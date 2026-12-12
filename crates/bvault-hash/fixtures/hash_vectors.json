@@ -1,0 +1,12 @@
+{
+  "generator": "lcg-v1",
+  "vectors": [
+    {"size": 0, "sample_hash": "c77b3abb6f87acd9", "full_hash": "2d06800538d394c2"},
+    {"size": 1, "sample_hash": "8d13c4cfba075073", "full_hash": "32cd626f54ba457e"},
+    {"size": 1023, "sample_hash": "b526ecb76b0fa65a", "full_hash": "2cc521ce4485a7e4"},
+    {"size": 1048575, "sample_hash": "f7b75786b9157593", "full_hash": "4805ddfdcd693cde"},
+    {"size": 1048576, "sample_hash": "9d66713515c2ff9d", "full_hash": "4444662fc265803d"},
+    {"size": 1048577, "sample_hash": "d3fae3268d4cec5a", "full_hash": "2e95a1911fae56b7"},
+    {"size": 3145745, "sample_hash": "856ab665bda73b19", "full_hash": "c725484a9b13bf48"}
+  ]
+}
