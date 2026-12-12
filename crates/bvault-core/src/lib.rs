@@ -12,6 +12,7 @@ pub mod auxiliary;
 pub mod error;
 pub mod page;
 pub mod pdb;
+pub mod reader;
 pub mod string;
 pub mod track;
 
@@ -33,6 +34,7 @@ pub use auxiliary::{
 };
 pub use error::{Error, Result};
 pub use pdb::PdbBuilder;
+pub use reader::{read_pdb, PdbContent, PdbPlaylist, PdbTrack};
 pub use track::{
     Beat, BeatGrid, CuePoint, CueType, FileType, HotCueColor, Key, TrackAnalysis, Waveform,
     WaveformColorEntry, WaveformColorPreview, WaveformColorPreviewColumn, WaveformColumn,

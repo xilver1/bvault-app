@@ -17,7 +17,7 @@ pub struct Config {
     /// Where builds are staged, one subdir per export id. Throwaway.
     pub staging_root: PathBuf,
     pub db_max_connections: u32,
-    /// Abandoned exports older than this are swept.
+    /// Exports unused for this long are swept.
     pub export_ttl: Duration,
     /// Must match the gateway's: whichever sees a session extends it by this.
     pub session_ttl: Duration,

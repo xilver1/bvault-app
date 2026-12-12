@@ -133,13 +133,6 @@ pub fn validate_pdb(data: &[u8]) -> ValidationResult {
     let next_unused_page = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
     result.stats.total_pages = next_unused_page;
 
-    if next_unused_page > actual_pages {
-        result.add_error(format!(
-            "Header next_unused_page ({}) exceeds actual page count ({})",
-            next_unused_page, actual_pages
-        ));
-    }
-
     // Parse table pointers starting at byte 28
     // TablePointer structure from page.rs:
     //   Bytes 0-3: table_type
@@ -163,6 +156,21 @@ pub fn validate_pdb(data: &[u8]) -> ValidationResult {
             header[ptr_offset + 2],
             header[ptr_offset + 3],
         ]);
+
+        // The page each table would grow into. rekordbox reserves it beyond the
+        // end of the file, with next_unused_page above all of them.
+        let empty_candidate = u32::from_le_bytes([
+            header[ptr_offset + 4],
+            header[ptr_offset + 5],
+            header[ptr_offset + 6],
+            header[ptr_offset + 7],
+        ]);
+        if empty_candidate >= next_unused_page {
+            result.add_error(format!(
+                "Table {} (type {}) empty_candidate {} is not below next_unused_page {}",
+                i, table_type, empty_candidate, next_unused_page
+            ));
+        }
 
         let first_page = u32::from_le_bytes([
             header[ptr_offset + 8],
@@ -275,6 +283,11 @@ fn validate_data_page(page: &[u8], expected_idx: u32) -> Result<()> {
     //   Bytes 28-29: free_size
     //   Bytes 30-31: used_size
 
+    // The page reserved for a table without rows is all zeros.
+    if page.iter().all(|b| *b == 0) {
+        return Ok(());
+    }
+
     // Verify page_index matches position in file
     let stored_idx = u32::from_le_bytes([page[4], page[5], page[6], page[7]]);
     if stored_idx != expected_idx {
@@ -384,6 +397,19 @@ mod tests {
         let result = validate_pdb(&data);
         assert!(!result.valid);
         assert!(result.errors.iter().any(|e| e.contains("page_size")));
+    }
+
+    #[test]
+    fn test_validate_accepts_what_the_builder_writes() {
+        let mut builder = crate::pdb::PdbBuilder::new();
+        builder.add_playlist(1, 0, "Empty", vec![]);
+        let mut data = builder.build().unwrap();
+        let result = validate_pdb(&data);
+        assert!(result.valid, "Errors: {:?}", result.errors);
+
+        // next_unused_page below a table's reserved page: rekordbox refuses it.
+        data[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!validate_pdb(&data).valid);
     }
 
     #[test]

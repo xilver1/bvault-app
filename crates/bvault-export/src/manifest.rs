@@ -9,16 +9,24 @@ pub use bvault_manifest::{Manifest, ManifestEntry, Source};
 
 /// Input to a build.
 pub struct ExportInput<'a> {
-    /// `(content hash, store-relative raw location)` for every track in the
-    /// export, in the order that defines 1-based PDB id assignment.
-    pub tracks: &'a [(String, String)],
+    /// Every track in the export, with the ids given by [`crate::assign_ids`].
+    pub tracks: &'a [ExportTrack],
     /// Playlists as name -> member hashes (each hash also appears in `tracks`).
     pub playlists: &'a [PlaylistInput],
     /// DJ profile name written to `djprofile.nxs`.
     pub profile_name: &'a str,
 }
 
-/// One playlist: a name and its member hashes (unordered set).
+pub struct ExportTrack {
+    /// Ties together the PDB row, the ANLZ path and the device-library row. A
+    /// track that is already on the stick must keep the id it has there.
+    pub id: u32,
+    pub hash: String,
+    /// Where the audio is, relative to the raw store.
+    pub raw_location: String,
+}
+
+/// One playlist: a name and its member hashes, in playing order.
 pub struct PlaylistInput {
     pub name: String,
     pub hashes: Vec<String>,

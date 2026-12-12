@@ -89,7 +89,13 @@ pub async fn run_export_flow(playlist_name: &str, usb: bool, path: Option<String
         auth_token: session.token.clone(),
     };
 
-    reconcile_export(opts, progress).await?;
+    let failed = reconcile_export(opts, progress).await?;
+    if failed > 0 {
+        anyhow::bail!(
+            "{failed} files could not be written, so the USB still has its previous playlists. \
+             Run the same command again: what is already there won't be copied twice."
+        );
+    }
 
     match target {
         UsbTarget::Saf { .. } => {

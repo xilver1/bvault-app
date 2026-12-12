@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use bvault_core::{
@@ -13,49 +14,65 @@ use bvault_core::{
     generate_anlz_path, generate_dat_file, generate_devsetting, generate_djprofile,
     generate_ext_file, DeviceLibraryOptions, PdbBuilder, PlaylistSpec, TrackAnalysis,
 };
+use bvault_hash::Checksum;
 use bvault_store::{ArtifactStore, RawStore};
 
-use crate::manifest::{ExportInput, Manifest, ManifestEntry, PlaylistInput, Source};
+use crate::manifest::{ExportInput, ExportTrack, Manifest, ManifestEntry, PlaylistInput, Source};
 use crate::{Error, Result};
 
 /// Render the export's brain into `staging` and return the manifest of the full
 /// USB tree. Audio is not copied — audio entries point back into the raw store.
+///
+/// Entries come in the order they are safe to write: audio, then analyses, then
+/// the databases, with `export.pdb` last. A player reads the stick through that
+/// file, so until it lands the previous export still works.
 pub fn build_export(
     input: &ExportInput<'_>,
     artifacts: &ArtifactStore,
     raw: &RawStore,
     staging: &Path,
 ) -> Result<Manifest> {
+    let mut audio: Vec<ManifestEntry> = Vec::new();
     let mut entries: Vec<ManifestEntry> = Vec::new();
 
-    // 1. Load each analysis, assign a 1-based id and its Contents path. The id
-    //    ties together the PDB row, the ANLZ path, and the device-library row;
-    //    the Contents path is what ANLZ's PPTH and the PDB bake in.
-    let mut analyses: Vec<TrackAnalysis> = Vec::with_capacity(input.tracks.len());
-    let mut refs: Vec<TrackRef> = Vec::with_capacity(input.tracks.len());
+    let mut tracks: Vec<&ExportTrack> = input.tracks.iter().collect();
+    tracks.sort_by_key(|t| t.id);
+
+    // 1. Per track: its ANLZ files (.DAT/.EXT/.2EX), each embedding the audio's
+    //    Contents path, and its audio entry. One track at a time, letting go of
+    //    the waveforms before the next: they are nearly all of an analysis, and
+    //    a whole library of them doesn't fit in this service's memory.
+    let mut analyses: Vec<TrackAnalysis> = Vec::with_capacity(tracks.len());
     let mut id_by_hash: HashMap<&str, u32> = HashMap::new();
+    for track in tracks {
+        let hash = track.hash.as_str();
+        let mut analysis: TrackAnalysis =
+            serde_json::from_slice(&artifacts.get(hash, "analysis.json")?)
+                .map_err(|e| Error::Decode(format!("{hash}/analysis.json: {e}")))?;
 
-    for (i, (hash, raw_location)) in input.tracks.iter().enumerate() {
-        let id = (i as u32) + 1;
-        let bytes = artifacts.get(hash, "analysis.json")?;
-        let mut analysis: TrackAnalysis = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::Decode(format!("{hash}/analysis.json: {e}")))?;
-
-        let ext = Path::new(raw_location)
+        let ext = Path::new(&track.raw_location)
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("bin");
         let contents_usb = format!("Contents/{hash}.{ext}");
-
-        analysis.id = id;
+        analysis.id = track.id;
         analysis.file_path = format!("/{contents_usb}"); // leading slash: PDB/ANLZ path form
-        id_by_hash.insert(hash.as_str(), id);
-        analyses.push(analysis);
-        refs.push(TrackRef {
-            hash: hash.clone(),
-            raw_location: raw_location.clone(),
-            contents_usb,
+
+        write_anlz(&analysis, staging, &mut entries)?;
+
+        // Not copied: the transfer streams it from the raw store to the USB.
+        audio.push(ManifestEntry {
+            usb_path: contents_usb,
+            size: raw.resolve(&track.raw_location)?.metadata()?.len(),
+            source: Source::Raw {
+                hash: track.hash.clone(),
+            },
         });
+
+        analysis.waveform = Default::default();
+        analysis.beat_grid = Default::default();
+        id_by_hash.insert(hash, track.id);
+        analyses.push(analysis);
     }
 
     // 2. Playlists in a stable (name-sorted) order; ids 1-based, shared verbatim
@@ -76,26 +93,10 @@ pub fn build_export(
         })
         .collect();
 
-    // 3. export.pdb
-    let mut pdb = PdbBuilder::new();
-    for a in &analyses {
-        pdb.add_track(a, &generate_anlz_path(a.id));
-    }
-    for (i, p) in playlists.iter().enumerate() {
-        pdb.add_playlist((i as u32) + 1, 0, &p.name, content_ids[i].clone());
-    }
-    let pdb_bytes = pdb.build()?;
-    write_staged(
-        staging,
-        "PIONEER/rekordbox/export.pdb",
-        &pdb_bytes,
-        &mut entries,
-    )?;
-
-    // 4. Device Library Plus: encrypted exportLibrary.db + its backup json.
+    // 3. Device Library Plus: encrypted exportLibrary.db + its backup json.
     write_device_library(&analyses, &playlists, &content_ids, staging, &mut entries)?;
 
-    // 5. Aux files.
+    // 4. Aux files.
     write_staged(
         staging,
         "PIONEER/DEVSETTING.DAT",
@@ -109,48 +110,44 @@ pub fn build_export(
         &mut entries,
     )?;
 
-    // 6. ANLZ per track (.DAT/.EXT/.2EX), each embedding the track's Contents path.
+    // 5. export.pdb
+    let mut pdb = PdbBuilder::new();
     for a in &analyses {
-        let dat_rel = generate_anlz_path(a.id);
-        let stem = dat_rel.strip_suffix(".DAT").unwrap_or(&dat_rel);
-        let total_samples = (a.duration_secs * a.sample_rate.max(1) as f64).round() as u64;
-
-        let dat = generate_dat_file(
-            &a.beat_grid,
-            &a.waveform,
-            &a.file_path,
-            a.file_size,
-            total_samples,
-        )?;
-        write_staged(staging, &dat_rel, &dat, &mut entries)?;
-
-        let ext = generate_ext_file(&a.beat_grid, &a.waveform, &a.file_path, &a.cue_points)?;
-        write_staged(staging, &format!("{stem}.EXT"), &ext, &mut entries)?;
-
-        let two = generate_2ex_file(&a.beat_grid, &a.waveform, &a.file_path, &a.cue_points)?;
-        write_staged(staging, &format!("{stem}.2EX"), &two, &mut entries)?;
+        pdb.add_track(a, &generate_anlz_path(a.id));
     }
-
-    // 7. Audio: not copied. Each track is a manifest entry pointing at the raw
-    //    store by hash; the transfer streams it straight to the USB.
-    for r in &refs {
-        let size = raw.resolve(&r.raw_location)?.metadata()?.len();
-        entries.push(ManifestEntry {
-            usb_path: r.contents_usb.clone(),
-            size,
-            source: Source::Raw {
-                hash: r.hash.clone(),
-            },
-        });
+    for (i, p) in playlists.iter().enumerate() {
+        pdb.add_playlist((i as u32) + 1, 0, &p.name, content_ids[i].clone());
     }
+    write_staged(
+        staging,
+        "PIONEER/rekordbox/export.pdb",
+        &pdb.build()?,
+        &mut entries,
+    )?;
 
-    Ok(Manifest { entries })
+    audio.append(&mut entries);
+    Ok(Manifest { entries: audio })
 }
 
-struct TrackRef {
-    hash: String,
-    raw_location: String,
-    contents_usb: String,
+fn write_anlz(a: &TrackAnalysis, staging: &Path, entries: &mut Vec<ManifestEntry>) -> Result<()> {
+    let dat_rel = generate_anlz_path(a.id);
+    let stem = dat_rel.strip_suffix(".DAT").unwrap_or(&dat_rel);
+    let total_samples = (a.duration_secs * a.sample_rate.max(1) as f64).round() as u64;
+
+    let dat = generate_dat_file(
+        &a.beat_grid,
+        &a.waveform,
+        &a.file_path,
+        a.file_size,
+        total_samples,
+    )?;
+    write_staged(staging, &dat_rel, &dat, entries)?;
+
+    let ext = generate_ext_file(&a.beat_grid, &a.waveform, &a.file_path, &a.cue_points)?;
+    write_staged(staging, &format!("{stem}.EXT"), &ext, entries)?;
+
+    let two = generate_2ex_file(&a.beat_grid, &a.waveform, &a.file_path, &a.cue_points)?;
+    write_staged(staging, &format!("{stem}.2EX"), &two, entries)
 }
 
 /// Port of the legacy `write_device_library`: deterministic device identity
@@ -186,11 +183,14 @@ fn write_device_library(
         fs::create_dir_all(parent)?;
     }
     build_export_library(&db_path, analyses, &specs, &opts)?;
-    let db_size = fs::metadata(&db_path)?.len();
+    let mut checksum = Checksum::new();
+    let db_size = io::copy(&mut fs::File::open(&db_path)?, &mut checksum)?;
     entries.push(ManifestEntry {
         usb_path: db_rel.to_string(),
         size: db_size,
-        source: Source::Staging,
+        source: Source::Staging {
+            hash: Some(checksum.finish()),
+        },
     });
 
     let json = build_devlib_backup_json(&opts)?;
@@ -216,7 +216,9 @@ fn write_staged(
     entries.push(ManifestEntry {
         usb_path: usb_path.to_string(),
         size: bytes.len() as u64,
-        source: Source::Staging,
+        source: Source::Staging {
+            hash: Some(Checksum::of(bytes)),
+        },
     });
     Ok(())
 }

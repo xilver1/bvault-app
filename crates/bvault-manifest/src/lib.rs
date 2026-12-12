@@ -33,7 +33,13 @@ pub struct ManifestEntry {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     /// A rendered file, present in the build's staging dir at `usb_path`.
-    Staging,
+    Staging {
+        /// `bvault_hash::Checksum` of the whole file. Size can't tell whether a
+        /// client already has it: a PDB grows in 4096-byte pages. `None` from
+        /// servers that predate it; clients must then write the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+    },
     /// Streamed verbatim from the raw music store by content hash — never copied
     /// into staging.
     Raw { hash: String },
@@ -51,7 +57,30 @@ mod tests {
         })
         .unwrap();
         assert_eq!(raw, r#"{"kind":"raw","hash":"ab12"}"#);
-        let staged = serde_json::to_string(&Source::Staging).unwrap();
-        assert_eq!(staged, r#"{"kind":"staging"}"#);
+        let staged = serde_json::to_string(&Source::Staging {
+            hash: Some("cd34".into()),
+        })
+        .unwrap();
+        assert_eq!(staged, r#"{"kind":"staging","hash":"cd34"}"#);
+    }
+
+    #[test]
+    fn old_and_new_sides_understand_each_other() {
+        // An old server: no checksum.
+        let old: Source = serde_json::from_str(r#"{"kind":"staging"}"#).unwrap();
+        assert!(matches!(old, Source::Staging { hash: None }));
+
+        // An old client: the enum as it was before the checksum.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OldSource {
+            Staging,
+            #[allow(dead_code)]
+            Raw {
+                hash: String,
+            },
+        }
+        let read: OldSource = serde_json::from_str(r#"{"kind":"staging","hash":"cd34"}"#).unwrap();
+        assert!(matches!(read, OldSource::Staging));
     }
 }

@@ -14,10 +14,15 @@
 //! (SQLCipher), confining OpenSSL to the export image.
 
 mod build;
+mod ids;
 mod manifest;
+#[cfg(test)]
+mod tests;
 
 pub use build::build_export;
-pub use manifest::{ExportInput, Manifest, ManifestEntry, PlaylistInput, Source};
+pub use bvault_core::{read_pdb, PdbContent};
+pub use ids::assign_ids;
+pub use manifest::{ExportInput, ExportTrack, Manifest, ManifestEntry, PlaylistInput, Source};
 
 use thiserror::Error;
 
@@ -34,6 +39,9 @@ pub enum Error {
 
     #[error("decoding a stored analysis: {0}")]
     Decode(String),
+
+    #[error("track ids: {0}")]
+    TrackIds(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

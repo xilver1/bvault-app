@@ -569,11 +569,14 @@ impl Meta {
         .await?)
     }
 
+    /// Hashes of a playlist, in the order [`Meta::playlist_tracks`] lists them.
     pub async fn playlist_hashes(&self, user_id: Uuid, id: Uuid) -> Result<Vec<String>> {
         let rows: Vec<(String,)> = sqlx::query_as(
             "select pt.hash from playlist_tracks pt
                  join playlists p on p.id = pt.playlist_id
-                 where pt.playlist_id = $1 and p.user_id = $2",
+                 join user_tracks ut on ut.hash = pt.hash and ut.user_id = p.user_id
+                 where pt.playlist_id = $1 and p.user_id = $2
+                 order by pt.added_at, ut.added_at, pt.hash",
         )
         .bind(id)
         .bind(user_id)

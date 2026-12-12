@@ -14,3 +14,6 @@ anyhow.workspace = true
 tracing.workspace = true
 futures-util = "0.3"
 
+[dev-dependencies]
+axum = "0.8" # stands in for the export-builder
+tempfile = "3"

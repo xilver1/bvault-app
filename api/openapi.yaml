@@ -1015,13 +1015,17 @@ paths:
         so the request must describe the **complete** content the USB should end up with.
 
         Two request forms:
-        - Implemented: `playlist_ids` — the server playlists as they are now (CLI).
-        - Proposed: `playlists` + `track_ids` — explicit content, merged by the client from
+        - `playlist_ids` — the server playlists as they are now (CLI).
+        - `playlists` + `track_ids` — explicit content, merged by the client from
           the USB's `BVAULT/state.json` (kept snapshots, updated and new playlists). Hashes
           must belong to the caller's library; `track_ids` preserves the ids tracks already
           have on the USB so their ANLZ paths do not move. Tracks without an id get
-          `max(id)+1…` in hash order. Excluded tracks are reported in `skipped`.
+          `max(id)+1…` in hash order, counting every id sent, used or not.
+        Tracks that can't be exported are reported in `skipped`.
         Exactly one of `playlist_ids` / `playlists` must be present.
+
+        `manifest.entries` come in the order they are safe to write: audio, analyses, the other
+        databases and, last, `export.pdb`. Until that file lands the USB keeps working as it was.
       x-bvault-status: implemented
       requestBody:
         required: true
@@ -1035,7 +1039,9 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/CreateExportResponse" }
         "400":
-          description: No playlists selected, or none of their tracks is analyzed.
+          description: |
+            No playlists selected, none of their tracks can be exported, a playlist without a
+            name, two with the same one, or `track_ids` that repeat an id or use 0.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1054,8 +1060,9 @@ paths:
       description: |
         Used when a USB has no `BVAULT/state.json` (exported by the CLI or an older app) so the
         client can adopt its content. Tracks whose path is `Contents/{hash}.{ext}` with a hash
-        in the caller's library come back with `hash`; any other track is foreign.
-      x-bvault-status: proposed
+        in the caller's library come back with `hash`; any other track is foreign. Databases
+        written by rekordbox can be read too. Folders are left out. Up to 32 MiB.
+      x-bvault-status: implemented
       requestBody:
         required: true
         content:
@@ -1093,8 +1100,8 @@ paths:
       operationId: getExportManifest
       summary: Re-fetch the manifest of a staged export
       description: |
-        Staged exports are swept after `EXPORT_TTL_SECONDS` (24 h). Implemented: counted from
-        creation. Proposed: reading the manifest or a file refreshes the TTL (inactivity-based).
+        Staged exports are swept `EXPORT_TTL_SECONDS` (24 h) after they were last used: reading
+        the manifest or a file renews them.
         A `404` on resume means "rebuild with POST /exports".
       x-bvault-status: implemented
       parameters: [{ $ref: "#/components/parameters/ExportId" }]
@@ -1639,23 +1646,20 @@ components:
           items: { type: string, format: uuid }
           description: Server playlists, current content. The complete set the USB should hold.
         playlists:
-          x-bvault-status: proposed
           type: array
           minItems: 1
           items: { $ref: "#/components/schemas/ExportPlaylist" }
           description: Explicit final content of the USB (client-side merge).
         track_ids:
-          x-bvault-status: proposed
           type: object
           additionalProperties: { type: integer, minimum: 1 }
-          description: Hash → PDB track id to preserve. Only meaningful with `playlists`.
+          description: Hash → PDB track id to preserve.
         profile_name:
           type: [string, "null"]
           default: bvault
           description: DJ profile name written to `djprofile.nxs`.
 
     ExportPlaylist:
-      x-bvault-status: proposed
       type: object
       required: [name, hashes]
       properties:
@@ -1663,7 +1667,7 @@ components:
         hashes:
           type: array
           items: { $ref: "#/components/schemas/Hash" }
-          description: Members, in playlist order.
+          description: Members, in playlist order. Repeated ones count once.
         source_id:
           type: [string, "null"]
           format: uuid
@@ -1671,18 +1675,17 @@ components:
 
     CreateExportResponse:
       type: object
-      required: [export_id, manifest]
+      required: [export_id, manifest, track_ids, skipped]
       properties:
         export_id: { type: string, format: uuid }
         manifest: { $ref: "#/components/schemas/Manifest" }
         track_ids:
-          x-bvault-status: proposed
           type: object
           additionalProperties: { type: integer }
           description: Final hash → id assignment, to be stored in `BVAULT/state.json`.
         skipped:
-          x-bvault-status: proposed
           type: array
+          description: Tracks asked for that the USB won't have.
           items:
             type: object
             required: [hash, reason]
@@ -1691,7 +1694,6 @@ components:
               reason: { type: string, enum: [not_analyzed, not_in_library] }
 
     PdbInspection:
-      x-bvault-status: proposed
       type: object
       required: [tracks, playlists]
       properties:
@@ -1699,11 +1701,11 @@ components:
           type: array
           items:
             type: object
-            required: [id, path]
+            required: [id, path, title, hash]
             properties:
               id: { type: integer }
               path: { type: string, description: "As stored in the PDB, e.g. /Contents/ab12….flac" }
-              title: { type: [string, "null"] }
+              title: { type: string }
               hash:
                 description: Set when the path is a BeatVault `Contents/{hash}` in the caller's library.
                 oneOf:
@@ -1758,12 +1760,12 @@ components:
       properties:
         kind: { type: string, const: staging }
         hash:
-          x-bvault-status: proposed
           type: string
           pattern: "^[0-9a-f]{16}$"
           description: |
             xxh3-64 of the **whole** file (not the 1 MiB sample), lowercase hex. Lets clients
             skip identical files; size alone is not enough (PDB pages are 4096-byte aligned).
+            Servers from before 2026-12 don't send it: write the file.
 
     SourceRaw:
       type: object

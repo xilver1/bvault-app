@@ -10,6 +10,7 @@ edition = "2021"
 # (to compile vendored OpenSSL), same as when device_library.rs first landed.
 bvault-core = { path = "../bvault-core", features = ["device-library"] }
 bvault-store = { path = "../bvault-store" }
+bvault-hash = { path = "../bvault-hash" } # checksums of the rendered files
 # The manifest wire types now live in a serde-only leaf crate; re-exported from
 # this crate so server-side call sites still say `bvault_export::Manifest`.
 bvault-manifest = { path = "../bvault-manifest" }
@@ -18,3 +19,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+bvault-core = { path = "../bvault-core", features = ["debug-tools"] } # validate_pdb
+tempfile = "3"

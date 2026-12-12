@@ -29,3 +29,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
+
+[dev-dependencies]
+bvault-core = { path = "../../crates/bvault-core" }
+bvault-hash = { path = "../../crates/bvault-hash" }
+# Drives the router in-process: `oneshot` a request, no socket needed.
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+# `#[sqlx::test]` gives each test its own migrated database.
+sqlx = { version = "0.8", default-features = false, features = ["macros", "migrate"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

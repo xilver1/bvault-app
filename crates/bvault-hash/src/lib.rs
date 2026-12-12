@@ -21,7 +21,7 @@
 
 use std::io::{self, Write};
 
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 /// Bytes of content sampled from the head of the file, before the length suffix.
 /// Matches core's 1 MiB window; changing it would change every existing hash.
@@ -98,6 +98,41 @@ impl ContentHasher {
 }
 
 impl Write for ContentHasher {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// xxh3-64 of *all* the bytes, in hex. Not a track's identity: this is how a
+/// client tells whether a small rendered file (a PDB, an ANLZ) has changed,
+/// where [`ContentHasher`] would miss anything past the first MiB.
+#[derive(Default)]
+pub struct Checksum(Xxh3);
+
+impl Checksum {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Checksum of bytes already in memory.
+    pub fn of(data: &[u8]) -> String {
+        hash_hex(xxh3_64(data))
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(&self) -> String {
+        hash_hex(self.0.digest())
+    }
+}
+
+impl Write for Checksum {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.update(buf);
         Ok(buf.len())
@@ -193,6 +228,21 @@ mod tests {
         let mut src = &data[..];
         io::copy(&mut src, &mut h).unwrap();
         assert_eq!(h.finalize(), want);
+    }
+
+    #[test]
+    fn checksum_covers_every_byte() {
+        let mut data = pseudo_random(2 * SAMPLE_BYTES);
+        let before = Checksum::of(&data);
+        let mut streamed = Checksum::new();
+        data.chunks(4099).for_each(|c| streamed.update(c));
+        assert_eq!(streamed.finish(), before);
+
+        // Past the sample: same identity, different checksum.
+        let identity = hash_bytes(&data);
+        *data.last_mut().unwrap() ^= 1;
+        assert_eq!(hash_bytes(&data), identity);
+        assert_ne!(Checksum::of(&data), before);
     }
 
     #[test]

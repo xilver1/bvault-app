@@ -42,6 +42,8 @@ use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 
+use bvault_hash::Checksum;
+
 /// The resolved write target for an export.
 #[derive(Debug, Clone)]
 pub enum UsbTarget {
@@ -87,6 +89,15 @@ impl UsbSink {
     pub async fn file_len(&self, rel: &str) -> Result<Option<u64>> {
         match self {
             UsbSink::Fs(s) => s.file_len(rel).await,
+            UsbSink::Saf(_) => Ok(None),
+        }
+    }
+
+    /// Checksum of the whole file at `rel`, read back from the target. `None`
+    /// where reading isn't supported (SAF).
+    pub async fn checksum(&self, rel: &str) -> Result<Option<String>> {
+        match self {
+            UsbSink::Fs(s) => s.checksum(rel).await.map(Some),
             UsbSink::Saf(_) => Ok(None),
         }
     }
@@ -153,6 +164,20 @@ impl FsSink {
             Ok(m) => Ok(Some(m.len())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).context("stat on USB"),
+        }
+    }
+
+    async fn checksum(&self, rel: &str) -> Result<String> {
+        let mut file = File::open(self.root.join(rel))
+            .await
+            .context("opening a file on the USB")?;
+        let mut checksum = Checksum::new();
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            match file.read(&mut buf).await.context("reading the USB")? {
+                0 => return Ok(checksum.finish()),
+                n => checksum.update(&buf[..n]),
+            }
         }
     }
 

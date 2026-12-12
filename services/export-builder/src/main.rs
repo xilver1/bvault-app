@@ -5,7 +5,10 @@
 mod config;
 mod error;
 mod routes;
+mod staging;
 mod state;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,38 +61,14 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Hourly sweep of export dirs older than the configured TTL.
+/// Hourly sweep of exports unused for longer than the configured TTL.
 async fn run_sweeper(state: AppState) {
     let mut tick = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tick.tick().await;
-        if let Err(e) = sweep_once(&state).await {
+        let config = &state.config;
+        if let Err(e) = staging::sweep(&config.staging_root, config.export_ttl).await {
             warn!(error = %e, "export sweep failed");
         }
     }
-}
-
-async fn sweep_once(state: &AppState) -> std::io::Result<()> {
-    let now = std::time::SystemTime::now();
-    let mut entries = tokio::fs::read_dir(&state.config.staging_root).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let meta = entry.metadata().await?;
-        if !meta.is_dir() {
-            continue;
-        }
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .map(|age| age > state.config.export_ttl)
-            .unwrap_or(false);
-        if stale {
-            let path = entry.path();
-            match tokio::fs::remove_dir_all(&path).await {
-                Ok(()) => info!(path = %path.display(), "swept stale export"),
-                Err(e) => warn!(path = %path.display(), error = %e, "failed to sweep export"),
-            }
-        }
-    }
-    Ok(())
 }
