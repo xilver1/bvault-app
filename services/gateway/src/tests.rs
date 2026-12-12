@@ -231,6 +231,7 @@ async fn analysis_status_reflects_store_and_queue(pool: PgPool) {
         .artifacts
         .put(
             "aa06",
+            1,
             &[("analysis.json", analysis.to_string().as_bytes())],
         )
         .unwrap();
@@ -646,15 +647,15 @@ async fn a_waveform_exists_once_analyzed(pool: PgPool) {
 
     let column =
         json!({"height": 90, "luminance": 1, "blue": 2, "red": 60, "green": 30, "blue2": 12});
-    let analysis = json!({"waveform": {"color_preview": {"columns": vec![column; 1200]}, "detail": {"entries": []}}});
+    let analysis = json!({"waveform": {"color_preview": {"columns": vec![column; 1200]}, "detail": {"entries": vec![json!({"red": 7, "green": 1, "blue": 0, "height": 18}); 9000]}}});
     let bytes = analysis.to_string();
     s.state
         .artifacts
-        .put("aa11", &[("analysis.json", bytes.as_bytes())])
+        .put("aa11", 1, &[("analysis.json", bytes.as_bytes())])
         .unwrap();
     let (status, waveform) = s.get(user, path).await;
     assert_eq!(status, StatusCode::OK);
-    for (series, value) in [("height", 90), ("low", 60), ("mid", 30), ("high", 12)] {
+    for (series, value) in [("height", 127), ("low", 127), ("mid", 127), ("high", 127)] {
         assert_eq!(waveform[series], json!(vec![value; 400]), "{series}");
     }
 
