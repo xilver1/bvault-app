@@ -146,14 +146,20 @@ Add five tracks to a thousand-track playlist and only those five are transferred
 
 Metrics and logs already leave the cluster for the observability host — a Prometheus
 agent remote-writes, and a Grafana Alloy DaemonSet pushes pod logs to Loki. The third leg
-is **distributed tracing**: every Rust service exports OpenTelemetry spans over **OTLP/HTTP
-(protobuf, port 4318)** to **Grafana Tempo**, which sits beside Prometheus and Loki as
-another datasource in the same Grafana.
+is **distributed tracing**: every service — the three Rust ones and the Python
+yt-dlp-ingest — exports OpenTelemetry spans over **OTLP/HTTP (protobuf, port 4318)** to
+**Grafana Tempo**, which sits beside Prometheus and Loki as another datasource in the same
+Grafana.
 
-Tracing is **opt-in and never fatal.** With no endpoint in the environment the services
-install exactly the `fmt` subscriber they always had — no exporter, no background thread.
-A misconfigured or unreachable collector logs a warning and the service keeps serving;
-observability is never allowed to take the pipeline down.
+Tracing is **opt-in and never fatal.** With no endpoint in the environment the Rust
+services install exactly the `fmt` subscriber they always had and the Python service
+installs no SDK at all — no exporter, no background thread. A misconfigured or unreachable
+collector logs a warning and the service keeps serving; observability is never allowed to
+take the pipeline down.
+
+`OTEL_*` means the same thing in both languages, since both read the standard environment:
+the one difference is that yt-dlp-ingest takes its log level from `LOG_LEVEL` where the
+Rust services take theirs from `RUST_LOG`.
 
 ### Turning it on
 
@@ -213,6 +219,35 @@ YouTube deliberately get none — internal topology isn't third parties' busines
 
 Server spans are named by axum's *matched route* (`GET /playlists/{id}`), never the
 concrete URI, so a playlist id can't explode into one Tempo series per track.
+
+### Span kinds, and why they matter
+
+Tempo's **metrics-generator** turns these spans into metrics without anyone reading a
+trace: `traces_spanmetrics_*` (rate, error rate, latency, keyed on service, span name,
+span kind and status code) and a **service graph**. Those land in the same Prometheus the
+cluster already remote-writes to, so "is the service working well?" becomes a query
+rather than an investigation.
+
+The graph is built by pairing an *outgoing* span with the *incoming* span it parents, and
+only these four kinds are eligible:
+
+| Edge | Outgoing | Incoming | Where |
+|------|----------|----------|-------|
+| Direct request | `client` | `server` | gateway ↔ yt-dlp-ingest, both directions |
+| Messaging | `producer` | `consumer` | gateway → jobs table → analysis-worker, and → yt-dlp-ingest |
+
+So every hop needs *both* halves. Emitting only server and consumer spans yields a graph
+with nodes and no edges at all. Two details carry the weight:
+
+- The `traceparent` on the job row is captured **inside** the producer span, not in the
+  request span above it — the consumer has to be the producer's direct child for the
+  pairing to match.
+- Client spans mark **4xx as an error** as well as 5xx, unlike server spans. On the
+  calling side a 404 is a failed dependency call, and that asymmetry is what makes a
+  per-dependency error rate mean anything.
+
+Enabling the generator is Tempo-side configuration (`metrics_generator` plus an
+`overrides` block — processors are off by default), not something the services export.
 
 ---
 
