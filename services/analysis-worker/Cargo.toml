@@ -20,6 +20,7 @@ bvault-telemetry = { path = "../../crates/bvault-telemetry" }
 # device-library feature OFF. This worker image stays tiny.
 
 tokio = { workspace = true, features = ["time"] } # + timers; workspace has rt/macros
+serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }

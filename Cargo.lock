@@ -360,6 +360,7 @@ dependencies = [
  "bvault-jobs",
  "bvault-store",
  "bvault-telemetry",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

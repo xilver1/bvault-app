@@ -18,7 +18,7 @@ mod waveform;
 pub use decode::{decode, DecodedAudio, Metadata};
 pub use error::{Error, Result};
 pub use tempo::{detect_bpm, detect_first_beat, BpmRange};
-pub use waveform::WaveformGenerator;
+pub use waveform::WaveformScan;
 
 use std::path::Path;
 
@@ -27,13 +27,26 @@ use tracing::info;
 
 use bvault_core::{BeatGrid, TrackAnalysis};
 
+/// Raised when an analysis made by an earlier version is wrong and worth redoing.
+///
+/// 2: waveforms cover the whole track. Before, they stopped after [`FIRST_CAP`] samples.
+pub const REVISION: u32 = 2;
+
+const FIRST_CAP: f64 = 12_500_000.0;
+
+/// Is an analysis of that revision still good for a track like this one?
+pub fn is_current(revision: u32, duration_secs: f64, sample_rate: u32) -> bool {
+    revision >= REVISION || duration_secs * f64::from(sample_rate) <= FIRST_CAP
+}
+
 /// Tunables for a single analysis. Defaults reproduce the values validated
 /// against the golden files.
 #[derive(Debug, Clone)]
 pub struct AnalyzeOptions {
     /// Cap on samples buffered for analysis (~50 MB at 4 bytes/sample). The full
-    /// stream is still decoded for an accurate duration; only the analysis buffer
-    /// is bounded, keeping peak memory predictable on the RAM-limited worker.
+    /// stream is still decoded for an accurate duration and for the waveforms; only
+    /// the buffer the tempo is detected from is bounded, keeping peak memory
+    /// predictable on the RAM-limited worker.
     pub max_samples: usize,
     /// BPM octave-folding range.
     pub bpm_range: BpmRange,
@@ -65,14 +78,24 @@ pub fn analyze_source(
     fallback_title: Option<&str>,
     opts: &AnalyzeOptions,
 ) -> Result<TrackAnalysis> {
-    let audio = decode::decode(source, hint_ext, opts.max_samples)?;
+    let mut scan: Option<WaveformScan> = None;
+    let audio = decode::decode(
+        source,
+        hint_ext,
+        opts.max_samples,
+        |samples, sample_rate| {
+            scan.get_or_insert_with(|| WaveformScan::new(sample_rate))
+                .push(samples)
+        },
+    )?;
 
     let bpm = tempo::detect_bpm(&audio.samples, audio.sample_rate, &opts.bpm_range);
     let first_beat_ms = tempo::detect_first_beat(&audio.samples, audio.sample_rate);
     let beat_grid = BeatGrid::constant_tempo(bpm, first_beat_ms, audio.duration_secs * 1000.0);
 
-    let waveform =
-        WaveformGenerator::new(audio.sample_rate).generate(&audio.samples, audio.duration_secs);
+    let scan = scan.unwrap_or_else(|| WaveformScan::new(audio.sample_rate));
+    let whole = audio.complete.then_some(audio.samples.as_slice());
+    let waveform = scan.finish(audio.duration_secs, whole);
 
     // Metadata fallbacks live here, not in the decoder: the decoder reports what
     // the tags say; the caller decides what "unknown" should read as.
@@ -146,4 +169,17 @@ pub fn is_supported_extension(ext: &str) -> bool {
         ext.to_lowercase().as_str(),
         "mp3" | "flac" | "wav" | "aiff" | "aif" | "m4a" | "aac"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_current;
+
+    #[test]
+    fn only_long_tracks_of_the_first_revision_are_redone() {
+        assert!(is_current(1, 280.0, 44_100));
+        assert!(!is_current(1, 290.0, 44_100));
+        assert!(!is_current(1, 270.0, 48_000));
+        assert!(is_current(2, 3600.0, 48_000));
+    }
 }

@@ -18,6 +18,8 @@ use crate::{Error, Result};
 pub struct DecodedAudio {
     /// Mono, f32-normalised samples, capped at `max_samples`.
     pub samples: Vec<f32>,
+    /// Whether `samples` is the whole track.
+    pub complete: bool,
     /// True decoded length in seconds, measured over the *full* stream even when
     /// the sample buffer above was capped.
     pub duration_secs: f64,
@@ -42,7 +44,8 @@ pub struct Metadata {
 }
 
 /// Decode `source` to mono f32, buffering at most `max_samples` for analysis.
-/// The whole stream is still walked so `duration_secs` is accurate.
+/// The whole stream is still walked so `duration_secs` is accurate, and all of it
+/// passes through `on_samples` (mono samples, sample rate), however long it is.
 ///
 /// `hint_ext` is the extension without the dot; it helps Symphonia probe and
 /// sets the `FileType` rekordbox records.
@@ -50,6 +53,7 @@ pub fn decode(
     source: Box<dyn MediaSource>,
     hint_ext: Option<&str>,
     max_samples: usize,
+    mut on_samples: impl FnMut(&[f32], u32),
 ) -> Result<DecodedAudio> {
     let mss = MediaSourceStream::new(source, Default::default());
 
@@ -101,6 +105,7 @@ pub fn decode(
     let metadata = read_metadata(&mut format);
 
     let mut samples: Vec<f32> = Vec::new();
+    let mut chunk: Vec<f32> = Vec::new();
     let mut total_samples = 0u64;
 
     loop {
@@ -119,8 +124,11 @@ pub fn decode(
         }
         let decoded = decoder.decode(&packet)?;
         total_samples += decoded.frames() as u64;
+        chunk.clear();
+        append_mono_f32(&decoded, &mut chunk);
+        on_samples(&chunk, sample_rate);
         if samples.len() < max_samples {
-            append_mono_f32(&decoded, &mut samples);
+            samples.extend_from_slice(&chunk);
         }
     }
 
@@ -128,6 +136,7 @@ pub fn decode(
     debug!(total_samples, duration_secs, "decoded audio");
 
     Ok(DecodedAudio {
+        complete: samples.len() as u64 == total_samples,
         samples,
         duration_secs,
         sample_rate,
