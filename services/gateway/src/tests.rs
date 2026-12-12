@@ -852,6 +852,11 @@ async fn a_batch_respects_its_limits(pool: PgPool) {
     assert_eq!(s.downloads(user).await, json!([]));
 }
 
+/// A cookies.txt of someone signed in to YouTube.
+fn account(value: &str) -> String {
+    format!(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\t{value}\n")
+}
+
 #[sqlx::test]
 #[ignore = "needs Postgres (DATABASE_URL)"]
 async fn cookies_go_in_but_never_out_to_a_client(pool: PgPool) {
@@ -873,7 +878,10 @@ async fn cookies_go_in_but_never_out_to_a_client(pool: PgPool) {
         s.app.clone().oneshot(request)
     };
     assert_eq!(status().await, "missing");
-    assert_eq!(hand_over("mine").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        hand_over(&account("mine")).await.unwrap().status(),
+        StatusCode::OK
+    );
     assert_eq!(status().await, "ok");
 
     // Only the download service, acting for the user, can read them.
@@ -881,7 +889,10 @@ async fn cookies_go_in_but_never_out_to_a_client(pool: PgPool) {
         s.send_json(&token, "GET", path).await.0,
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(s.get(user, path).await.1, json!({"cookies_txt": "mine"}));
+    assert_eq!(
+        s.get(user, path).await.1,
+        json!({"cookies_txt": account("mine")})
+    );
 
     // A download YouTube blocks says they expired; one that fails for its own
     // reasons doesn't.
@@ -896,12 +907,12 @@ async fn cookies_go_in_but_never_out_to_a_client(pool: PgPool) {
     assert_eq!(status().await, "expired");
 
     // The service handing back rotated cookies is no proof they work again...
-    let rotated = json!({"cookies_txt": "rotated"});
+    let rotated = json!({"cookies_txt": account("rotated")});
     s.call(user, "POST", path, Some(rotated.clone())).await;
     assert_eq!(s.get(user, path).await.1, rotated);
     assert_eq!(status().await, "expired");
     // ...but the user signing in again is a fresh start.
-    hand_over("new").await.unwrap();
+    hand_over(&account("new")).await.unwrap();
     assert_eq!(status().await, "ok");
 
     // Disconnected, a download still running can't bring them back.
@@ -978,9 +989,10 @@ async fn youtube_playlists_are_read_as_the_user(pool: PgPool) {
     // Without cookies YouTube isn't even asked.
     let mine = "/ytdlp/my-playlists";
     assert_eq!(s.get(user, mine).await.0, StatusCode::PRECONDITION_FAILED);
+    let sealed = bvault_auth::encrypt_cookie(&account("mine"), &[0; 32]).unwrap();
     s.state
         .meta
-        .set_youtube_cookies(user, Some(b"sealed"))
+        .set_youtube_cookies(user, Some(&sealed))
         .await
         .unwrap();
     let cookies = || async { s.get(user, "/auth/youtube/status").await.1 };

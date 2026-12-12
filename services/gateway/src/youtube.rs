@@ -76,8 +76,10 @@ pub async fn my_playlists(
     user: AuthUser,
     State(st): State<AppState>,
 ) -> ApiResult<Json<Vec<YoutubePlaylistSummary>>> {
-    let (present, ..) = st.meta.youtube_cookie_state(user.id).await?;
-    if !present {
+    if !stored_cookies(&st, user.id)
+        .await?
+        .is_some_and(|c| signed_in(&c))
+    {
         return Err(GatewayError::YoutubeSignIn);
     }
     let answer = ask(&st, &user, "/my-playlists", &[]).await;
@@ -283,14 +285,31 @@ pub async fn get_cookies(
     user: AuthUser,
     State(st): State<AppState>,
 ) -> ApiResult<Json<Cookies>> {
-    let ciphertext = st
-        .meta
-        .youtube_cookies(user.id)
+    let cookies_txt = stored_cookies(&st, user.id)
         .await?
         .ok_or(GatewayError::NotFound)?;
-    let cookies_txt = bvault_auth::decrypt_cookie(&ciphertext, &st.config.cookie_encryption_key)
-        .map_err(|e| GatewayError::Internal(format!("Failed to decrypt cookies: {e}")))?;
     Ok(Json(Cookies { cookies_txt }))
+}
+
+async fn stored_cookies(st: &AppState, user_id: Uuid) -> ApiResult<Option<String>> {
+    let Some(ciphertext) = st.meta.youtube_cookies(user_id).await? else {
+        return Ok(None);
+    };
+    bvault_auth::decrypt_cookie(&ciphertext, &st.config.cookie_encryption_key)
+        .map(Some)
+        .map_err(|e| GatewayError::Internal(format!("Failed to decrypt cookies: {e}")))
+}
+
+/// Do these cookies.txt lines identify a Google account? YouTube hands cookies to
+/// anonymous visitors too, and downloads used to store those.
+fn signed_in(cookies_txt: &str) -> bool {
+    const PROOF: [&str; 3] = ["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"];
+    cookies_txt.lines().any(|line| {
+        // domain, subdomains, path, secure, expiry, name, value
+        let mut fields = line.split('\t').skip(5);
+        fields.next().is_some_and(|name| PROOF.contains(&name))
+            && fields.next().is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 /// From the user, new cookies; from yt-dlp-ingest, the same ones as YouTube
@@ -330,8 +349,11 @@ pub async fn cookie_status(
     user: AuthUser,
     State(st): State<AppState>,
 ) -> ApiResult<Json<CookieStatus>> {
-    let (present, expired, checked_at) = st.meta.youtube_cookie_state(user.id).await?;
-    let status = match (present, expired) {
+    let connected = stored_cookies(&st, user.id)
+        .await?
+        .is_some_and(|cookies| signed_in(&cookies));
+    let (expired, checked_at) = st.meta.youtube_cookie_state(user.id).await?;
+    let status = match (connected, expired) {
         (false, _) => "missing",
         (true, true) => "expired",
         (true, false) => "ok",
@@ -343,4 +365,30 @@ pub async fn cookie_status(
 /// "you're", which yt-dlp spells with either apostrophe.
 pub fn rejects_cookies(error: &str) -> bool {
     error.contains("Sign in to confirm you") && error.contains("not a bot")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_an_account_from_an_anonymous_visit() {
+        let visit = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tYSC\tabc\n";
+        assert!(!signed_in(visit));
+        assert!(!signed_in(""));
+        let account = format!("{visit}.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PAPISID\tabc\r\n");
+        assert!(signed_in(&account));
+        let signed_out = format!("{visit}.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\t\n");
+        assert!(!signed_in(&signed_out));
+    }
+
+    #[test]
+    fn only_a_bot_check_rejects_the_cookies() {
+        assert!(rejects_cookies("Sign in to confirm you're not a bot"));
+        assert!(rejects_cookies(
+            "Sign in to confirm you\u{2019}re not a bot"
+        ));
+        assert!(!rejects_cookies("Sign in to confirm your age"));
+        assert!(!rejects_cookies("This video is unavailable"));
+    }
 }

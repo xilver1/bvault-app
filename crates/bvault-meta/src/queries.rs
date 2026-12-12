@@ -237,14 +237,14 @@ impl Meta {
         Ok(())
     }
 
-    /// (has cookies, they were rejected, when that was last known).
+    /// (the cookies were rejected, when that was last known).
     pub async fn youtube_cookie_state(
         &self,
         user_id: Uuid,
-    ) -> Result<(bool, bool, Option<DateTime<Utc>>)> {
+    ) -> Result<(bool, Option<DateTime<Utc>>)> {
         Ok(sqlx::query_as(
             r#"
-            select youtube_cookies is not null, youtube_cookies_expired, youtube_cookies_checked_at
+            select youtube_cookies_expired, youtube_cookies_checked_at
             from users where id = $1
             "#,
         )
