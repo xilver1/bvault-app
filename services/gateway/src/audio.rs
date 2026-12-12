@@ -77,6 +77,8 @@ pub struct Waveform {
 /// The part of `analysis.json` this needs, in the analyzer's CDJ colour names.
 #[derive(Deserialize)]
 struct Analysis {
+    duration_secs: f64,
+    sample_rate: u32,
     waveform: Waveforms,
 }
 #[derive(Deserialize)]
@@ -97,7 +99,7 @@ struct Entry {
 struct Preview {
     columns: Vec<Column>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Copy, Default)]
 struct Column {
     red: u8,
     green: u8,
@@ -116,17 +118,45 @@ pub async fn waveform(
     // A couple of megabytes to read and parse: not on the async thread.
     let waveform = tokio::task::spawn_blocking(move || {
         // Not analyzed yet, or never will be.
+        let revision = st.artifacts.revision(&hash).unwrap_or_default();
         let bytes = st
             .artifacts
             .get(&hash, "analysis.json")
             .map_err(|_| GatewayError::NotFound)?;
         serde_json::from_slice::<Analysis>(&bytes)
-            .map(|analysis| reduce(&analysis.waveform))
+            .map(|mut analysis| {
+                if revision < 2 {
+                    analysis.realign();
+                }
+                reduce(&analysis.waveform)
+            })
             .map_err(|e| GatewayError::Internal(format!("analysis of {hash}: {e}")))
     })
     .await
     .map_err(|e| GatewayError::Internal(e.to_string()))??;
     Ok(([(header::CACHE_CONTROL, IMMUTABLE)], Json(waveform)))
+}
+
+impl Analysis {
+    /// The first analyzer looked only at this many samples. In longer tracks it
+    /// stretched the preview over the whole length, and put the detail's missing part
+    /// at the start. Put each where it sounds; what it never saw stays silent.
+    fn realign(&mut self) {
+        const SEEN: f64 = 12_500_000.0;
+        let seen = SEEN / (self.duration_secs * f64::from(self.sample_rate));
+        if seen >= 1.0 {
+            return;
+        }
+        let entries = &mut self.waveform.detail.entries;
+        let missing = entries.len() - (entries.len() as f64 * seen) as usize;
+        entries.rotate_left(missing);
+
+        let columns = &mut self.waveform.color_preview.columns;
+        *columns = (0..columns.len())
+            .map(|i| columns.get((i as f64 / seen) as usize).copied())
+            .map(Option::unwrap_or_default)
+            .collect();
+    }
 }
 
 fn reduce(waveforms: &Waveforms) -> Waveform {
@@ -204,6 +234,38 @@ mod tests {
         assert_eq!(reduced.low[0], 127);
         assert_eq!((reduced.mid[100], reduced.mid[300]), (0, 127));
         assert!(reduced.high.iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn an_early_analysis_of_a_long_track_is_put_back_in_place() {
+        // Ten minutes, of which the first analyzer saw 283 s: loud, then quiet with mids.
+        let (seen, total) = (42_517, 90_000);
+        let mut entries = vec![0; total - seen];
+        entries.extend((0..seen).map(|i| if i < seen / 2 { 20 } else { 5 }));
+        let columns = (0..1200).map(|i| if i < 600 { 0 } else { 12 }).collect();
+        let mut analysis = Analysis {
+            duration_secs: 600.0,
+            sample_rate: 44_100,
+            waveform: waveforms(entries, columns),
+        };
+        analysis.realign();
+        let reduced = reduce(&analysis.waveform);
+        // In columns: it changes at 94 and what was seen ends at 189.
+        assert_eq!((reduced.height[0], reduced.height[90]), (127, 127));
+        assert_eq!((reduced.height[100], reduced.height[185]), (31, 31));
+        assert!(reduced.height[190..].iter().all(|v| *v == 0));
+        assert_eq!(
+            (reduced.mid[90], reduced.mid[100], reduced.mid[195]),
+            (0, 127, 0)
+        );
+
+        let mut short = Analysis {
+            duration_secs: 60.0,
+            sample_rate: 44_100,
+            waveform: waveforms(vec![0, 9, 9], vec![1, 2, 3]),
+        };
+        short.realign();
+        assert_eq!(short.waveform.detail.entries[0].height, 0);
     }
 
     #[test]

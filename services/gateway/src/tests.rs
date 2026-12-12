@@ -647,7 +647,7 @@ async fn a_waveform_exists_once_analyzed(pool: PgPool) {
 
     let column =
         json!({"height": 90, "luminance": 1, "blue": 2, "red": 60, "green": 30, "blue2": 12});
-    let analysis = json!({"waveform": {"color_preview": {"columns": vec![column; 1200]}, "detail": {"entries": vec![json!({"red": 7, "green": 1, "blue": 0, "height": 18}); 9000]}}});
+    let analysis = json!({"duration_secs": 60.0, "sample_rate": 44100, "waveform": {"color_preview": {"columns": vec![column; 1200]}, "detail": {"entries": vec![json!({"red": 7, "green": 1, "blue": 0, "height": 18}); 9000]}}});
     let bytes = analysis.to_string();
     s.state
         .artifacts
