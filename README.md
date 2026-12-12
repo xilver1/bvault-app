@@ -300,6 +300,10 @@ thing a headless CLI can't do well on a phone: it opens a Google sign-in in a We
 syncs the resulting YouTube cookies to the gateway, so authenticated ingestion works from
 mobile.
 
+A **native Android client** is in development in the parent repository (`bvault-android/`). It
+talks to the same gateway as the CLI; the contract both rely on is
+[`api/openapi.yaml`](api/openapi.yaml).
+
 ---
 
 ## Build & CI

@@ -1,0 +1,1787 @@
+openapi: 3.1.0
+info:
+  title: BeatVault API
+  version: 1.0.0-draft
+  summary: Public HTTP API of the BeatVault gateway and export-builder.
+  description: |
+    Formal contract for every BeatVault client (the `bvault` CLI and the Android app).
+
+    **Source of truth.** Operations and schemas marked `x-bvault-status: implemented` mirror the
+    current code (`services/gateway/src/routes.rs`, `services/export-builder/src/routes.rs`).
+    Those marked `x-bvault-status: proposed` are the additions specified in
+    `docs/android/technical-design.md` (parent repository) and are **not implemented yet**.
+    Fields added to existing schemas are marked the same way.
+
+    **Routing.** Both services sit behind one host. The ingress sends `/exports*` to the
+    export-builder and everything else to the gateway, so clients use a single base URL.
+
+    **Errors.** Every error body is `{"error": "<message>"}`. Internal details are never
+    returned. `404` is also used for "exists but is not yours", so ids cannot be enumerated.
+
+    **Identity of a track.** `hash` is 16 lowercase hex chars: xxh3-64 over the first 1 MiB of
+    the file followed by the total length as little-endian u64 (see crate `bvault-hash`).
+  license:
+    name: Proprietary
+servers:
+  - url: https://192.168.0.200.nip.io
+    description: Home-lab ingress (LAN and Tailscale). TLS issued by the BeatVault private CA.
+  - url: http://192.168.0.200.nip.io
+    description: Current plain-HTTP ingress (to be removed once TLS lands).
+
+tags:
+  - name: health
+  - name: auth
+  - name: tracks
+  - name: playlists
+  - name: analysis
+  - name: ingest
+  - name: uploads
+  - name: youtube
+  - name: jobs
+  - name: exports
+    description: Served by the export-builder service.
+  - name: realtime
+  - name: internal
+    description: Service-to-service only. Must not be reachable through the public ingress.
+
+security:
+  - bearer: []
+
+paths:
+  # ---------------------------------------------------------------- health
+  /health:
+    get:
+      tags: [health]
+      operationId: health
+      summary: Liveness check
+      description: |
+        Implemented: returns the plain text `ok`.
+        Proposed: returns JSON with `api_version` so clients can detect an outdated server.
+      security: []
+      x-bvault-status: implemented
+      responses:
+        "200":
+          description: Service is up.
+          content:
+            text/plain:
+              schema: { type: string, const: ok }
+            application/json:
+              x-bvault-status: proposed
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+
+  /status:
+    get:
+      tags: [jobs]
+      operationId: queueStatus
+      summary: Job counts per kind and status (global, not user-scoped)
+      x-bvault-status: implemented
+      responses:
+        "200":
+          description: Queue counters.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ------------------------------------------------------------------ auth
+  /auth/register:
+    post:
+      tags: [auth]
+      operationId: register
+      summary: Create an account and open a session
+      security: []
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "200":
+          description: Account created; session issued.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409":
+          description: Username already taken (case-insensitive).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Exchange credentials for a session token
+      security: []
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "200":
+          description: Session issued. The raw token is shown only once.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Revoke the presented session token
+      description: Idempotent. Succeeds even without or with an unknown token.
+      security: [{ bearer: [] }, {}]
+      x-bvault-status: implemented
+      responses:
+        "204": { description: Session revoked (or there was none). }
+
+  /auth/me:
+    get:
+      tags: [auth]
+      operationId: me
+      summary: Validate the session and return the current user
+      description: Also applies sliding expiration, so `expires_at` reflects any extension.
+      x-bvault-status: proposed
+      responses:
+        "200":
+          description: Current user and session.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MeResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /auth/sessions:
+    get:
+      tags: [auth]
+      operationId: listSessions
+      summary: List the user's open sessions (one per device)
+      x-bvault-status: proposed
+      responses:
+        "200":
+          description: Open sessions, most recently used first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SessionInfo" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /auth/sessions/{session_id}:
+    delete:
+      tags: [auth]
+      operationId: revokeSession
+      summary: Revoke one of the user's sessions (e.g. a lost phone)
+      x-bvault-status: proposed
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      responses:
+        "204": { description: Revoked. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /auth/youtube/cookies:
+    get:
+      tags: [youtube]
+      operationId: getYoutubeCookies
+      summary: Read the stored YouTube cookies (decrypted)
+      description: |
+        Implemented: any session of the user can read them.
+        Proposed: restricted to internal callers (`X-Internal-Key`); clients never read them back.
+      x-bvault-status: implemented
+      security: [{ bearer: [] }, { internalKey: [], internalUser: [] }]
+      responses:
+        "200":
+          description: Netscape cookies.txt content.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/YoutubeCookies" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No cookies stored for this user.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    post:
+      tags: [youtube]
+      operationId: setYoutubeCookies
+      summary: Store YouTube cookies (encrypted at rest with AES-256-GCM)
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/YoutubeCookies" }
+      responses:
+        "200": { description: Stored. Empty body. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /auth/youtube/status:
+    get:
+      tags: [youtube]
+      operationId: youtubeCookieStatus
+      summary: Whether the stored YouTube cookies are present and still accepted
+      x-bvault-status: proposed
+      responses:
+        "200":
+          description: Cookie health.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/YoutubeCookieStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ---------------------------------------------------------------- tracks
+  /tracks:
+    get:
+      tags: [tracks]
+      operationId: listTracks
+      summary: List the user's library
+      x-bvault-status: implemented
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, format: int64, default: 100, minimum: 1 }
+        - name: offset
+          in: query
+          schema: { type: integer, format: int64, default: 0, minimum: 0 }
+        - name: q
+          in: query
+          description: Case-insensitive title substring filter.
+          schema: { type: string }
+        - name: sort
+          in: query
+          x-bvault-status: proposed
+          schema:
+            type: string
+            enum: [added_desc, added_asc, title_asc, bpm_asc, bpm_desc]
+            default: added_desc
+      responses:
+        "200":
+          description: One page of tracks.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TrackView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [tracks]
+      operationId: registerTrack
+      summary: Link an already-stored raw file to the user's library
+      description: Low-level; used by tooling. Clients should prefer uploads.
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterTrack" }
+      responses:
+        "200":
+          description: Registered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hash]
+                properties:
+                  hash: { $ref: "#/components/schemas/Hash" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /tracks/lookup:
+    post:
+      tags: [tracks]
+      operationId: lookupTracks
+      summary: Resolve a set of hashes to track metadata (only those in the user's library)
+      description: Used to label the files already present on a USB stick.
+      x-bvault-status: proposed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hashes]
+              properties:
+                hashes:
+                  type: array
+                  maxItems: 5000
+                  items: { $ref: "#/components/schemas/Hash" }
+      responses:
+        "200":
+          description: Known tracks. Unknown or foreign hashes are omitted.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TrackView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /tracks/{hash}:
+    patch:
+      tags: [tracks]
+      operationId: updateTrack
+      summary: Edit the user's display metadata for a track
+      x-bvault-status: proposed
+      parameters: [{ $ref: "#/components/parameters/TrackHash" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TrackPatch" }
+      responses:
+        "200":
+          description: Updated track.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrackView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [tracks]
+      operationId: removeTrack
+      summary: Remove a track from the user's library (and from their playlists)
+      description: Unlinks `user_tracks`; the shared raw file is not deleted.
+      x-bvault-status: proposed
+      parameters: [{ $ref: "#/components/parameters/TrackHash" }]
+      responses:
+        "204": { description: Removed. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /tracks/{hash}/raw:
+    get:
+      tags: [tracks]
+      operationId: downloadTrackRaw
+      summary: Stream the original audio file
+      description: |
+        Implemented: full body, `application/octet-stream`, no `Content-Length`, no ranges.
+        Proposed: `Accept-Ranges: bytes`, `206` partial responses, the real audio
+        `Content-Type`, `ETag` = track hash and `Cache-Control: private, immutable`.
+        Required for seeking in the streaming player and for resumable downloads.
+      x-bvault-status: implemented
+      parameters:
+        - $ref: "#/components/parameters/TrackHash"
+        - name: Range
+          in: header
+          x-bvault-status: proposed
+          schema: { type: string, example: "bytes=1048576-" }
+      responses:
+        "200":
+          description: Whole file.
+          headers:
+            Content-Length: { schema: { type: integer }, x-bvault-status: proposed }
+            Accept-Ranges: { schema: { type: string, const: bytes }, x-bvault-status: proposed }
+            ETag: { schema: { type: string }, x-bvault-status: proposed }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+            audio/*:
+              x-bvault-status: proposed
+              schema: { type: string, contentMediaType: "audio/*" }
+        "206":
+          x-bvault-status: proposed
+          description: Requested byte range.
+          headers:
+            Content-Range: { schema: { type: string, example: "bytes 1048576-41234566/41234567" } }
+          content:
+            audio/*:
+              schema: { type: string, contentMediaType: "audio/*" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "416":
+          x-bvault-status: proposed
+          description: Range not satisfiable.
+
+  # ------------------------------------------------------------- playlists
+  /playlists:
+    get:
+      tags: [playlists]
+      operationId: listPlaylists
+      summary: List the user's playlists (newest first)
+      x-bvault-status: implemented
+      responses:
+        "200":
+          description: Playlists.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Playlist" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [playlists]
+      operationId: createOrExtendPlaylist
+      summary: Create a playlist, or add tracks to an existing one with the same name
+      description: |
+        Upsert by `(user, name)`: if a playlist with this name exists, `hashes` are added to it
+        (duplicates ignored) and `description` is left unchanged.
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreatePlaylist" }
+      responses:
+        "200":
+          description: Id of the created or extended playlist.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreatedId" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /playlists/{id}:
+    get:
+      tags: [playlists]
+      operationId: getPlaylist
+      summary: Get one playlist header
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/PlaylistId" }]
+      responses:
+        "200":
+          description: Playlist.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Playlist" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [playlists]
+      operationId: updatePlaylist
+      summary: Rename a playlist or change its description
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/PlaylistId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlaylistPatch" }
+      responses:
+        "200":
+          description: Updated playlist.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Playlist" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Another playlist of this user already has that name.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    delete:
+      tags: [playlists]
+      operationId: deletePlaylist
+      summary: Delete a playlist (tracks stay in the library)
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/PlaylistId" }]
+      responses:
+        "204": { description: Deleted (idempotent). }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /playlists/{id}/hashes:
+    get:
+      tags: [playlists]
+      operationId: playlistHashes
+      summary: Member hashes of a playlist
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/PlaylistId" }]
+      responses:
+        "200":
+          description: Hashes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Hash" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /playlists/{id}/tracks:
+    get:
+      tags: [playlists]
+      operationId: playlistTracks
+      summary: Members of a playlist with full track metadata, in playlist order
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/PlaylistId" }]
+      responses:
+        "200":
+          description: Tracks.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TrackView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /playlists/{id}/remove:
+    post:
+      tags: [playlists]
+      operationId: removePlaylistTracks
+      summary: Remove tracks from a playlist
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/PlaylistId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hashes]
+              properties:
+                hashes:
+                  type: array
+                  items: { $ref: "#/components/schemas/Hash" }
+      responses:
+        "204": { description: Removed (unknown playlist is a silent no-op). }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # -------------------------------------------------------------- analysis
+  /analyze:
+    post:
+      tags: [analysis]
+      operationId: analyzePlaylists
+      summary: Enqueue analysis for every not-yet-analyzed track of some playlists
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AnalyzeRequest" }
+      responses:
+        "200":
+          description: Batch created. Track its progress at `/batches/{id}` or via WebSocket.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AnalyzeResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /batches/{id}:
+    get:
+      tags: [analysis]
+      operationId: batchProgress
+      summary: Progress of an analysis batch
+      x-bvault-status: implemented
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Progress.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchProgress" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ---------------------------------------------------------------- ingest
+  /ingest/upload:
+    post:
+      tags: [ingest]
+      operationId: ingestUpload
+      summary: Single-request audio upload (≤ 200 MiB)
+      description: |
+        Used by yt-dlp-ingest and the CLI. Mobile clients use the resumable `/uploads` flow.
+        The file field may be named `file` or `audio`; its filename's extension decides the
+        stored extension (default `mp3`). Analysis is enqueued automatically.
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, contentMediaType: application/octet-stream }
+                title: { type: string }
+                artist: { type: string }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IngestResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+
+  /ingest/gdrive:
+    post:
+      tags: [ingest]
+      operationId: ingestGdrive
+      summary: Server-side import of every audio file in a Google Drive folder (synchronous)
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [access_token, folder_id]
+              properties:
+                access_token: { type: string, description: "Google OAuth token with drive.readonly." }
+                folder_id: { type: string }
+      responses:
+        "200":
+          description: Imported files.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [imported_count, tracks]
+                properties:
+                  imported_count: { type: integer }
+                  tracks:
+                    type: array
+                    items: { $ref: "#/components/schemas/IngestResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /ingest/ytdlp:
+    get:
+      tags: [ingest, youtube]
+      operationId: listDownloads
+      summary: The user's yt-dlp downloads, whichever client asked for them
+      description: |
+        Unfinished ones first, then the most recently finished. One entry per URL: a retry
+        replaces the attempt it repeats.
+      x-bvault-status: implemented
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 100, minimum: 1 }
+      responses:
+        "200":
+          description: Downloads.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Download" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [ingest, youtube]
+      operationId: ingestYtdlp
+      summary: Enqueue a yt-dlp download of one URL
+      description: |
+        De-duplicated per (user, url) while in flight: a repeat request returns the same job.
+        On success the downloaded audio is uploaded to the user's library, added to
+        `playlist_ids` and its analysis enqueued. A repeat request may name more playlists.
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri }
+                title:
+                  type: [string, "null"]
+                  description: Shown in the download list until the track exists.
+                playlist_ids:
+                  type: array
+                  items: { type: string, format: uuid }
+                  description: The user's playlists the track joins. 404 if any is not theirs.
+      responses:
+        "200":
+          description: Accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job_id, status]
+                properties:
+                  job_id: { type: integer, format: int64 }
+                  status: { type: string, const: accepted }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /ingest/ytdlp/completed:
+    get:
+      tags: [ingest, youtube]
+      operationId: completedYtdlp
+      summary: URLs this user has already ingested successfully
+      x-bvault-status: implemented
+      responses:
+        "200":
+          description: URLs.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /search:
+    get:
+      tags: [youtube]
+      operationId: searchYoutube
+      summary: Search YouTube through yt-dlp
+      x-bvault-status: implemented
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 10, minimum: 1, maximum: 50 }
+      responses:
+        "200":
+          description: Results.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SearchResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /ytdlp/playlist:
+    get:
+      tags: [youtube]
+      operationId: expandYoutubePlaylist
+      summary: Expand a YouTube playlist URL into its entries (uses the user's cookies)
+      x-bvault-status: proposed
+      parameters:
+        - name: url
+          in: query
+          required: true
+          schema: { type: string, format: uri }
+      responses:
+        "200":
+          description: Playlist entries.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/YoutubePlaylist" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /ytdlp/my-playlists:
+    get:
+      tags: [youtube]
+      operationId: myYoutubePlaylists
+      summary: The user's own YouTube playlists (requires valid cookies)
+      x-bvault-status: proposed
+      responses:
+        "200":
+          description: Playlists (without entries).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/YoutubePlaylistSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "412":
+          description: No valid YouTube cookies stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  # --------------------------------------------------------------- uploads
+  /uploads:
+    post:
+      tags: [uploads]
+      operationId: createUpload
+      summary: Start a resumable upload (≤ 2 GiB)
+      x-bvault-status: proposed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateUpload" }
+      responses:
+        "201":
+          description: Upload session created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+        "200":
+          description: The `hash` is already in the user's library; nothing to upload.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadDuplicate" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+
+  /uploads/{upload_id}:
+    get:
+      tags: [uploads]
+      operationId: getUpload
+      summary: Current offset of an upload (for resuming)
+      x-bvault-status: proposed
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "200":
+          description: Upload state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      tags: [uploads]
+      operationId: putUploadChunk
+      summary: Append one chunk
+      description: |
+        The chunk must start exactly at the current `received` offset and be at most
+        `chunk_size` bytes. Retrying an already-applied chunk yields `409` with the real offset.
+      x-bvault-status: proposed
+      parameters:
+        - $ref: "#/components/parameters/UploadId"
+        - name: Content-Range
+          in: header
+          required: true
+          schema: { type: string, example: "bytes 0-8388607/2147483648" }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, contentMediaType: application/octet-stream }
+      responses:
+        "200":
+          description: Chunk stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Offset mismatch; resume from the returned `received`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+    delete:
+      tags: [uploads]
+      operationId: cancelUpload
+      summary: Cancel and discard an upload
+      x-bvault-status: proposed
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "204": { description: Discarded. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /uploads/{upload_id}/complete:
+    post:
+      tags: [uploads]
+      operationId: completeUpload
+      summary: Finalize an upload into the library and enqueue its analysis
+      x-bvault-status: proposed
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IngestResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Not all bytes received yet.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+        "422":
+          description: The client-supplied `hash` does not match the received content.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  # ------------------------------------------------------------------ jobs
+  /jobs/{id}:
+    get:
+      tags: [jobs]
+      operationId: getJob
+      summary: State of one of the user's ingest jobs
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/JobId" }]
+      responses:
+        "200":
+          description: Job state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JobStatusResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # -------------------------------------------------------------- realtime
+  /ws:
+    get:
+      tags: [realtime]
+      operationId: websocket
+      summary: WebSocket for live job, batch and analysis events
+      description: |
+        Upgrade with `Connection: Upgrade`, `Upgrade: websocket` and the usual bearer header.
+        Messages are JSON text frames: `ClientMessage` from client to server and `ServerEvent`
+        from server to client (see schemas). The server pings every 25 s. After any reconnect,
+        clients re-subscribe and re-fetch state over REST; a `resync` event asks for the same.
+      x-bvault-status: proposed
+      responses:
+        "101": { description: Switching protocols. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # --------------------------------------------------------------- exports
+  /exports:
+    post:
+      tags: [exports]
+      operationId: createExport
+      summary: Build a rekordbox USB layout for a set of playlists
+      description: |
+        Synchronous. Only analyzed tracks are included. The PDB is always rendered as a whole,
+        so the request must describe the **complete** content the USB should end up with.
+
+        Two request forms:
+        - Implemented: `playlist_ids` — the server playlists as they are now (CLI).
+        - Proposed: `playlists` + `track_ids` — explicit content, merged by the client from
+          the USB's `BVAULT/state.json` (kept snapshots, updated and new playlists). Hashes
+          must belong to the caller's library; `track_ids` preserves the ids tracks already
+          have on the USB so their ANLZ paths do not move. Tracks without an id get
+          `max(id)+1…` in hash order. Excluded tracks are reported in `skipped`.
+        Exactly one of `playlist_ids` / `playlists` must be present.
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateExport" }
+      responses:
+        "200":
+          description: Export staged.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreateExportResponse" }
+        "400":
+          description: No playlists selected, or none of their tracks is analyzed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: Build failed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /exports/inspect:
+    post:
+      tags: [exports]
+      operationId: inspectExportPdb
+      summary: Read an existing export.pdb from a USB (playlists, tracks, ids, paths)
+      description: |
+        Used when a USB has no `BVAULT/state.json` (exported by the CLI or an older app) so the
+        client can adopt its content. Tracks whose path is `Contents/{hash}.{ext}` with a hash
+        in the caller's library come back with `hash`; any other track is foreign.
+      x-bvault-status: proposed
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, contentMediaType: application/octet-stream }
+      responses:
+        "200":
+          description: Parsed content.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PdbInspection" }
+        "400":
+          description: Not a valid export.pdb.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+
+  /exports/{export_id}:
+    delete:
+      tags: [exports]
+      operationId: deleteExport
+      summary: Drop a staged export after a fully successful transfer
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/ExportId" }]
+      responses:
+        "204": { description: Deleted (idempotent). }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /exports/{export_id}/manifest:
+    get:
+      tags: [exports]
+      operationId: getExportManifest
+      summary: Re-fetch the manifest of a staged export
+      description: |
+        Staged exports are swept after `EXPORT_TTL_SECONDS` (24 h). Implemented: counted from
+        creation. Proposed: reading the manifest or a file refreshes the TTL (inactivity-based).
+        A `404` on resume means "rebuild with POST /exports".
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/ExportId" }]
+      responses:
+        "200":
+          description: Manifest.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Manifest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /exports/{export_id}/files/{usb_path}:
+    get:
+      tags: [exports]
+      operationId: getExportFile
+      summary: Stream one file of the export
+      description: |
+        `usb_path` is the manifest entry's path, slashes included, e.g.
+        `PIONEER/rekordbox/export.pdb` or `Contents/ab12cd34ef56ab78.flac`. Whole files only
+        (no ranges): transfers resume at file granularity.
+      x-bvault-status: implemented
+      parameters:
+        - $ref: "#/components/parameters/ExportId"
+        - name: usb_path
+          in: path
+          required: true
+          description: Multi-segment path (wildcard).
+          schema: { type: string }
+      responses:
+        "200":
+          description: File bytes.
+          headers:
+            Content-Length: { schema: { type: integer } }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # -------------------------------------------------------------- internal
+  /internal/jobs/claim:
+    post:
+      tags: [internal]
+      operationId: claimJob
+      summary: Lease the next pending job of a kind (yt-dlp-ingest worker)
+      security: [{ internalKey: [] }]
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, lease_secs]
+              properties:
+                kind: { $ref: "#/components/schemas/JobKind" }
+                lease_secs: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Leased job.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ClaimResponse" }
+        "204": { description: Nothing to do. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /internal/jobs/{id}:
+    post:
+      tags: [internal]
+      operationId: reportJob
+      summary: Flip a yt-dlp job to a terminal state
+      security: [{ internalKey: [], internalUser: [] }]
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/JobId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/JobReport" }
+      responses:
+        "204": { description: Recorded. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /internal/jobs/{id}/progress:
+    post:
+      tags: [internal]
+      operationId: reportJobProgress
+      summary: Report intra-job progress (not persisted; fanned out over WebSocket)
+      security: [{ internalKey: [], internalUser: [] }]
+      x-bvault-status: proposed
+      parameters: [{ $ref: "#/components/parameters/JobId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phase]
+              properties:
+                phase: { type: string, enum: [downloading, transcoding, uploading] }
+                percent: { type: [number, "null"], minimum: 0, maximum: 100 }
+      responses:
+        "204": { description: Broadcast. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: Opaque 64-hex-char session token from `/auth/login` or `/auth/register`.
+    internalKey:
+      type: apiKey
+      in: header
+      name: X-Internal-Key
+      description: Shared secret between in-cluster services.
+    internalUser:
+      type: apiKey
+      in: header
+      name: X-User-Id
+      description: With a valid `X-Internal-Key`, acts on behalf of this user id.
+
+  parameters:
+    TrackHash:
+      name: hash
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Hash" }
+    PlaylistId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    JobId:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+    ExportId:
+      name: export_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    UploadId:
+      name: upload_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    SessionId:
+      name: session_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    BadRequest:
+      description: Invalid input. The message is human-readable.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing, invalid or expired session.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Does not exist, or is not yours.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    TooLarge:
+      description: Body exceeds the size limit.
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+
+    Hash:
+      type: string
+      pattern: "^[0-9a-f]{16}$"
+      description: xxh3-64 content identity (first 1 MiB + LE u64 length), lowercase hex.
+      example: ab12cd34ef56ab78
+
+    HealthResponse:
+      x-bvault-status: proposed
+      type: object
+      required: [status, api_version]
+      properties:
+        status: { type: string, const: ok }
+        api_version: { type: integer, minimum: 1 }
+
+    # --- auth
+    Credentials:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 1 }
+        password: { type: string, minLength: 8 }
+        device_name:
+          x-bvault-status: proposed
+          type: string
+          maxLength: 100
+          description: Label shown in the session list, e.g. "Pixel 8".
+
+    SessionResponse:
+      type: object
+      required: [token, user_id, expires_at]
+      properties:
+        token: { type: string, pattern: "^[0-9a-f]{64}$" }
+        user_id: { type: string, format: uuid }
+        expires_at: { type: string, format: date-time }
+
+    MeResponse:
+      x-bvault-status: proposed
+      type: object
+      required: [user_id, username, expires_at, session_id]
+      properties:
+        user_id: { type: string, format: uuid }
+        username: { type: string }
+        session_id: { type: string, format: uuid }
+        expires_at: { type: string, format: date-time }
+
+    SessionInfo:
+      x-bvault-status: proposed
+      type: object
+      required: [id, created_at, last_seen_at, expires_at, current]
+      properties:
+        id: { type: string, format: uuid }
+        device_name: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        last_seen_at: { type: [string, "null"], format: date-time }
+        expires_at: { type: string, format: date-time }
+        current: { type: boolean, description: True for the session making the request. }
+
+    YoutubeCookies:
+      type: object
+      required: [cookies_txt]
+      properties:
+        cookies_txt: { type: string, description: Netscape cookies.txt format. }
+
+    YoutubeCookieStatus:
+      x-bvault-status: proposed
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok, expired, missing] }
+        checked_at: { type: [string, "null"], format: date-time }
+        detail: { type: [string, "null"] }
+
+    # --- tracks
+    TrackView:
+      type: object
+      required: [hash, added_at]
+      properties:
+        hash: { $ref: "#/components/schemas/Hash" }
+        title: { type: [string, "null"] }
+        artist:
+          x-bvault-status: proposed
+          type: [string, "null"]
+          description: User-supplied artist only (yt-dlp uploader names are not used).
+        added_at: { type: string, format: date-time }
+        duration_secs: { type: [number, "null"], description: "Null until analyzed." }
+        bpm: { type: [number, "null"], description: "Null until analyzed." }
+        bitrate: { type: [integer, "null"], description: "Average kbps of the file. Null until analyzed." }
+        size_bytes: { type: [integer, "null"], format: int64 }
+        format:
+          type: [string, "null"]
+          description: Lowercase file extension, e.g. `mp3`, `flac`.
+        analysis_status:
+          type: string
+          enum: [analyzed, pending, running, failed]
+          description: |
+            `pending` covers every track whose analysis is still to come, including one
+            that will be retried; `failed` means it ran out of attempts.
+
+    TrackPatch:
+      x-bvault-status: proposed
+      type: object
+      minProperties: 1
+      properties:
+        title: { type: string, minLength: 1 }
+        artist: { type: [string, "null"] }
+
+    RegisterTrack:
+      type: object
+      required: [hash, raw_location]
+      properties:
+        hash: { $ref: "#/components/schemas/Hash" }
+        raw_location: { type: string }
+        title: { type: [string, "null"] }
+        artist: { type: [string, "null"] }
+
+    # --- playlists
+    Playlist:
+      type: object
+      required: [id, name, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        user_id: { type: [string, "null"], format: uuid }
+        track_count: { type: integer }
+
+    CreatePlaylist:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1 }
+        description: { type: [string, "null"] }
+        hashes:
+          type: array
+          default: []
+          items: { $ref: "#/components/schemas/Hash" }
+
+    PlaylistPatch:
+      type: object
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1 }
+        description: { type: [string, "null"] }
+
+    CreatedId:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, format: uuid }
+
+    # --- analysis
+    AnalyzeRequest:
+      type: object
+      required: [playlist_ids]
+      properties:
+        playlist_ids:
+          type: array
+          minItems: 1
+          items: { type: string, format: uuid }
+        name: { type: [string, "null"] }
+
+    AnalyzeResponse:
+      type: object
+      required: [batch_id, total, enqueued]
+      properties:
+        batch_id: { type: string, format: uuid }
+        total: { type: integer, description: Distinct tracks in the selected playlists. }
+        enqueued: { type: integer, description: Tracks that needed analysis. }
+
+    BatchProgress:
+      type: object
+      required: [id, total, done, failed, complete]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: [string, "null"] }
+        total: { type: integer }
+        done: { type: integer, description: Tracks with a stored analysis. }
+        failed: { type: integer, description: Tracks whose analysis job is dead. }
+        complete: { type: boolean }
+
+    # --- ingest
+    IngestResult:
+      type: object
+      required: [hash, raw_location]
+      properties:
+        hash: { $ref: "#/components/schemas/Hash" }
+        raw_location: { type: string, description: Store-relative path. Informational. }
+        title: { type: [string, "null"] }
+        artist: { type: [string, "null"] }
+
+    SearchResult:
+      type: object
+      required: [title, url, uploader, video_id]
+      properties:
+        title: { type: string }
+        url: { type: string, format: uri }
+        duration_secs: { type: [integer, "null"], description: Null for live streams. }
+        uploader: { type: string }
+        thumbnail:
+          type: [string, "null"]
+          format: uri
+          description: Null in practice; derive the image from `video_id`.
+        video_id: { type: string }
+
+    Download:
+      type: object
+      required: [job_id, url, title, status, error, track, playlists, created_at, finished_at]
+      properties:
+        job_id: { type: integer, format: int64 }
+        url: { type: string }
+        title: { type: [string, "null"], description: As named in the request. }
+        status: { type: string, enum: [pending, running, succeeded, failed, dead] }
+        error: { type: [string, "null"] }
+        track:
+          description: |
+            The resulting track, analysis status included. Null until it succeeds, and for
+            downloads made before the server recorded it.
+          oneOf:
+            - $ref: "#/components/schemas/TrackView"
+            - type: "null"
+        playlists:
+          type: array
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+
+    YoutubePlaylistSummary:
+      x-bvault-status: proposed
+      type: object
+      required: [title, url]
+      properties:
+        title: { type: string }
+        url: { type: string, format: uri }
+        entry_count: { type: [integer, "null"] }
+        thumbnail: { type: [string, "null"], format: uri }
+
+    YoutubePlaylist:
+      x-bvault-status: proposed
+      type: object
+      required: [title, url, entries]
+      properties:
+        title: { type: string }
+        url: { type: string, format: uri }
+        entries:
+          type: array
+          items: { $ref: "#/components/schemas/SearchResult" }
+
+    # --- uploads
+    CreateUpload:
+      x-bvault-status: proposed
+      type: object
+      required: [filename, size]
+      properties:
+        filename: { type: string, description: Original name; its extension is kept. }
+        size: { type: integer, format: int64, minimum: 1, maximum: 2147483648 }
+        hash:
+          $ref: "#/components/schemas/Hash"
+          description: Optional client-computed hash; enables the duplicate short-circuit.
+        title: { type: [string, "null"] }
+        artist: { type: [string, "null"] }
+
+    UploadSession:
+      x-bvault-status: proposed
+      type: object
+      required: [upload_id, size, received, chunk_size, expires_at]
+      properties:
+        upload_id: { type: string, format: uuid }
+        size: { type: integer, format: int64 }
+        received: { type: integer, format: int64 }
+        chunk_size: { type: integer, description: "Max bytes per PUT (8 MiB)." }
+        expires_at: { type: string, format: date-time, description: Refreshed by every chunk. }
+
+    UploadDuplicate:
+      x-bvault-status: proposed
+      type: object
+      required: [status, track]
+      properties:
+        status: { type: string, const: duplicate }
+        track: { $ref: "#/components/schemas/TrackView" }
+
+    # --- jobs
+    JobKind:
+      type: string
+      enum: [analysis, yt_dlp_ingest]
+
+    JobStatus:
+      type: string
+      enum: [pending, running, succeeded, failed, dead]
+      description: "`failed` is retryable; `dead` is final."
+
+    JobStatusResponse:
+      type: object
+      required: [status]
+      properties:
+        status: { $ref: "#/components/schemas/JobStatus" }
+        error: { type: [string, "null"] }
+        result:
+          x-bvault-status: proposed
+          oneOf:
+            - type: "null"
+            - type: object
+              properties:
+                hash: { $ref: "#/components/schemas/Hash" }
+
+    StatusResponse:
+      type: object
+      required: [jobs]
+      properties:
+        jobs:
+          type: array
+          items:
+            type: object
+            required: [kind, status, count]
+            properties:
+              kind: { $ref: "#/components/schemas/JobKind" }
+              status: { $ref: "#/components/schemas/JobStatus" }
+              count: { type: integer, format: int64 }
+
+    JobReport:
+      type: object
+      required: [ok]
+      properties:
+        ok: { type: boolean }
+        error: { type: [string, "null"] }
+        result:
+          x-bvault-status: proposed
+          type: [object, "null"]
+          properties:
+            hash: { $ref: "#/components/schemas/Hash" }
+
+    ClaimResponse:
+      type: object
+      required: [id, payload]
+      properties:
+        id: { type: integer, format: int64 }
+        payload: { type: object, additionalProperties: true }
+        traceparent: { type: string, description: W3C trace context of the enqueuing request. }
+
+    # --- exports
+    CreateExport:
+      type: object
+      oneOf:
+        - required: [playlist_ids]
+        - required: [playlists]
+      properties:
+        playlist_ids:
+          type: array
+          minItems: 1
+          items: { type: string, format: uuid }
+          description: Server playlists, current content. The complete set the USB should hold.
+        playlists:
+          x-bvault-status: proposed
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/ExportPlaylist" }
+          description: Explicit final content of the USB (client-side merge).
+        track_ids:
+          x-bvault-status: proposed
+          type: object
+          additionalProperties: { type: integer, minimum: 1 }
+          description: Hash → PDB track id to preserve. Only meaningful with `playlists`.
+        profile_name:
+          type: [string, "null"]
+          default: bvault
+          description: DJ profile name written to `djprofile.nxs`.
+
+    ExportPlaylist:
+      x-bvault-status: proposed
+      type: object
+      required: [name, hashes]
+      properties:
+        name: { type: string, minLength: 1 }
+        hashes:
+          type: array
+          items: { $ref: "#/components/schemas/Hash" }
+          description: Members, in playlist order.
+        source_id:
+          type: [string, "null"]
+          format: uuid
+          description: Server playlist this snapshot came from (informational).
+
+    CreateExportResponse:
+      type: object
+      required: [export_id, manifest]
+      properties:
+        export_id: { type: string, format: uuid }
+        manifest: { $ref: "#/components/schemas/Manifest" }
+        track_ids:
+          x-bvault-status: proposed
+          type: object
+          additionalProperties: { type: integer }
+          description: Final hash → id assignment, to be stored in `BVAULT/state.json`.
+        skipped:
+          x-bvault-status: proposed
+          type: array
+          items:
+            type: object
+            required: [hash, reason]
+            properties:
+              hash: { $ref: "#/components/schemas/Hash" }
+              reason: { type: string, enum: [not_analyzed, not_in_library] }
+
+    PdbInspection:
+      x-bvault-status: proposed
+      type: object
+      required: [tracks, playlists]
+      properties:
+        tracks:
+          type: array
+          items:
+            type: object
+            required: [id, path]
+            properties:
+              id: { type: integer }
+              path: { type: string, description: "As stored in the PDB, e.g. /Contents/ab12….flac" }
+              title: { type: [string, "null"] }
+              hash:
+                description: Set when the path is a BeatVault `Contents/{hash}` in the caller's library.
+                oneOf:
+                  - { type: "null" }
+                  - { $ref: "#/components/schemas/Hash" }
+        playlists:
+          type: array
+          items:
+            type: object
+            required: [id, name, track_ids]
+            properties:
+              id: { type: integer }
+              name: { type: string }
+              track_ids:
+                type: array
+                items: { type: integer }
+
+    Manifest:
+      type: object
+      required: [entries]
+      description: Every file the USB must hold once the transfer completes.
+      properties:
+        entries:
+          type: array
+          items: { $ref: "#/components/schemas/ManifestEntry" }
+
+    ManifestEntry:
+      type: object
+      required: [usb_path, size, source]
+      properties:
+        usb_path:
+          type: string
+          description: USB-root-relative, forward slashes.
+          examples: ["Contents/ab12cd34ef56ab78.flac", "PIONEER/rekordbox/export.pdb"]
+        size: { type: integer, format: int64 }
+        source: { $ref: "#/components/schemas/ManifestSource" }
+
+    ManifestSource:
+      oneOf:
+        - $ref: "#/components/schemas/SourceStaging"
+        - $ref: "#/components/schemas/SourceRaw"
+      discriminator:
+        propertyName: kind
+        mapping:
+          staging: "#/components/schemas/SourceStaging"
+          raw: "#/components/schemas/SourceRaw"
+
+    SourceStaging:
+      type: object
+      required: [kind]
+      description: A file rendered by the export-builder (PDB, ANLZ, device library, aux).
+      properties:
+        kind: { type: string, const: staging }
+        hash:
+          x-bvault-status: proposed
+          type: string
+          pattern: "^[0-9a-f]{16}$"
+          description: |
+            xxh3-64 of the **whole** file (not the 1 MiB sample), lowercase hex. Lets clients
+            skip identical files; size alone is not enough (PDB pages are 4096-byte aligned).
+
+    SourceRaw:
+      type: object
+      required: [kind, hash]
+      description: Original audio streamed from the music store. `usb_path` is `Contents/{hash}.{ext}`.
+      properties:
+        kind: { type: string, const: raw }
+        hash: { $ref: "#/components/schemas/Hash" }
+
+    # --- realtime (WebSocket message bodies)
+    ClientMessage:
+      x-bvault-status: proposed
+      type: object
+      required: [op, topics]
+      properties:
+        op: { type: string, enum: [subscribe, unsubscribe] }
+        topics:
+          type: array
+          items:
+            type: string
+            description: "`user`, `job:{id}`, `batch:{uuid}` or `track:{hash}`."
+            pattern: "^(user|job:[0-9]+|batch:[0-9a-f-]{36}|track:[0-9a-f]{16})$"
+
+    ServerEvent:
+      x-bvault-status: proposed
+      oneOf:
+        - $ref: "#/components/schemas/EventJobStatus"
+        - $ref: "#/components/schemas/EventJobProgress"
+        - $ref: "#/components/schemas/EventTrackAnalysis"
+        - $ref: "#/components/schemas/EventBatchProgress"
+        - $ref: "#/components/schemas/EventYoutubeCookies"
+        - $ref: "#/components/schemas/EventResync"
+      discriminator:
+        propertyName: type
+        mapping:
+          job.status: "#/components/schemas/EventJobStatus"
+          job.progress: "#/components/schemas/EventJobProgress"
+          track.analysis: "#/components/schemas/EventTrackAnalysis"
+          batch.progress: "#/components/schemas/EventBatchProgress"
+          youtube.cookies: "#/components/schemas/EventYoutubeCookies"
+          resync: "#/components/schemas/EventResync"
+
+    EventJobStatus:
+      type: object
+      required: [type, job_id, kind, status]
+      properties:
+        type: { type: string, const: job.status }
+        job_id: { type: integer, format: int64 }
+        kind: { $ref: "#/components/schemas/JobKind" }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        error: { type: [string, "null"] }
+        track_hash: { $ref: "#/components/schemas/Hash" }
+
+    EventJobProgress:
+      type: object
+      required: [type, job_id, phase]
+      properties:
+        type: { type: string, const: job.progress }
+        job_id: { type: integer, format: int64 }
+        phase: { type: string, enum: [downloading, transcoding, uploading, decoding, tempo, waveform, writing] }
+        percent: { type: [number, "null"], minimum: 0, maximum: 100 }
+
+    EventTrackAnalysis:
+      type: object
+      required: [type, hash, status]
+      properties:
+        type: { type: string, const: track.analysis }
+        hash: { $ref: "#/components/schemas/Hash" }
+        status: { type: string, enum: [pending, running, analyzed, failed] }
+
+    EventBatchProgress:
+      type: object
+      required: [type, batch_id, total, done, failed, complete]
+      properties:
+        type: { type: string, const: batch.progress }
+        batch_id: { type: string, format: uuid }
+        total: { type: integer }
+        done: { type: integer }
+        failed: { type: integer }
+        complete: { type: boolean }
+
+    EventYoutubeCookies:
+      type: object
+      required: [type, status]
+      properties:
+        type: { type: string, const: youtube.cookies }
+        status: { type: string, enum: [ok, expired, missing] }
+
+    EventResync:
+      type: object
+      required: [type]
+      description: Events may have been lost; re-fetch subscribed state over REST.
+      properties:
+        type: { type: string, const: resync }
