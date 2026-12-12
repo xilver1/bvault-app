@@ -4,7 +4,7 @@
 #   docker build -f services/analysis-worker/Dockerfile -t <repo>/analysis-worker:<sha> .
 
 # --- chef -------------------------------------------------------------------
-FROM rust:1-slim-bookworm AS chef
+FROM rust:1.97.1-slim-bookworm AS chef
 RUN cargo install cargo-chef --locked
 WORKDIR /app
 

@@ -3,11 +3,11 @@
 # Build context MUST be the workspace root (shared crates live outside this dir):
 #   docker build -f services/gateway/Dockerfile -t <repo>/gateway:<sha> .
 #
-# Pin `rust:1-slim-bookworm` to a concrete minor (e.g. rust:1.83-slim-bookworm)
-# and cargo-chef to a fixed --version in CI for reproducible builds.
+# Rust is pinned: a floating `rust:1` broke the build the day a new compiler shipped.
+# cargo-chef still floats; pin it with --version if it ever does the same.
 
 # --- chef: shared toolchain + cargo-chef ------------------------------------
-FROM rust:1-slim-bookworm AS chef
+FROM rust:1.97.1-slim-bookworm AS chef
 RUN cargo install cargo-chef --locked
 WORKDIR /app
 
