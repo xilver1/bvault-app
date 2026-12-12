@@ -6,12 +6,18 @@
 //! out already-analyzed tracks — that filter is `ArtifactStore::exists`, applied
 //! by the gateway, because analyzed-ness is a fact about the store, not the DB.
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPool;
 use uuid::Uuid;
 
-use crate::model::{Batch, Playlist, Track};
+use crate::model::{Batch, DeviceSession, Playlist, Session, Track};
 use crate::{Error, Result};
+
+/// However much it is used, a session ends this long after login, so a stolen token
+/// doesn't live forever.
+const SESSION_MAX_AGE_DAYS: i32 = 365;
 
 /// Handle to the metadata database. Cheap to clone — wraps the pool.
 #[derive(Clone)]
@@ -60,24 +66,191 @@ impl Meta {
         token_hash: &str,
         user_id: Uuid,
         expires_at: DateTime<Utc>,
+        device_name: Option<&str>,
     ) -> Result<()> {
-        sqlx::query("insert into sessions (token_hash, user_id, expires_at) values ($1, $2, $3)")
-            .bind(token_hash)
-            .bind(user_id)
-            .bind(expires_at)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "insert into sessions (token_hash, user_id, expires_at, device_name) values ($1, $2, $3, $4)",
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(expires_at)
+        .bind(device_name)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
-    pub async fn lookup_session(&self, token_hash: &str) -> Result<Option<Uuid>> {
-        Ok(sqlx::query_as::<_, (Uuid,)>(
-            "select user_id from sessions where token_hash = $1 and expires_at > now()",
+    /// The live session behind a token, kept alive by being used: with less than
+    /// half of `ttl` left it gets a whole one again, up to [`SESSION_MAX_AGE_DAYS`]
+    /// after login. Most requests only read; a session in constant use is written
+    /// at most once an hour, for `last_seen_at`.
+    pub async fn lookup_session(&self, token_hash: &str, ttl: Duration) -> Result<Option<Session>> {
+        let Some((session, due)) = sqlx::query_as::<_, (Uuid, Uuid, DateTime<Utc>, bool)>(
+            r#"
+            select id, user_id, expires_at,
+                   expires_at < least(now() + make_interval(secs => $2 / 2),
+                                      created_at + make_interval(days => $3))
+                   or last_seen_at < now() - interval '1 hour'
+            from sessions
+            where token_hash = $1 and expires_at > now()
+            "#,
         )
         .bind(token_hash)
+        .bind(ttl.as_secs_f64())
+        .bind(SESSION_MAX_AGE_DAYS)
         .fetch_optional(&self.pool)
         .await?
-        .map(|(id,)| id))
+        .map(|(id, user_id, expires_at, due)| {
+            let session = Session {
+                id,
+                user_id,
+                expires_at,
+            };
+            (session, due)
+        }) else {
+            return Ok(None);
+        };
+        if !due {
+            return Ok(Some(session));
+        }
+        // No row: revoked between the two statements, so it is no session at all.
+        Ok(sqlx::query_as::<_, (DateTime<Utc>,)>(
+            r#"
+            update sessions
+            set last_seen_at = now(),
+                expires_at = case
+                    when expires_at < now() + make_interval(secs => $2 / 2)
+                    then greatest(expires_at, least(now() + make_interval(secs => $2),
+                                                    created_at + make_interval(days => $3)))
+                    else expires_at
+                end
+            where token_hash = $1
+            returning expires_at
+            "#,
+        )
+        .bind(token_hash)
+        .bind(ttl.as_secs_f64())
+        .bind(SESSION_MAX_AGE_DAYS)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|(expires_at,)| Session {
+            expires_at,
+            ..session
+        }))
+    }
+
+    /// The user's open sessions, most recently used first.
+    pub async fn list_sessions(&self, user_id: Uuid) -> Result<Vec<DeviceSession>> {
+        Ok(sqlx::query_as(
+            r#"
+            select id, device_name, created_at, last_seen_at, expires_at
+            from sessions
+            where user_id = $1 and expires_at > now()
+            order by last_seen_at desc, created_at desc
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Close one of the user's sessions. False if they have no such session.
+    pub async fn revoke_session(&self, user_id: Uuid, id: Uuid) -> Result<bool> {
+        let done = sqlx::query("delete from sessions where id = $1 and user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn username(&self, user_id: Uuid) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("select username from users where id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    // ---- auth: YouTube cookies (ciphertext; the gateway holds the key) ------
+
+    pub async fn youtube_cookies(&self, user_id: Uuid) -> Result<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>(
+            "select youtube_cookies from users where id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
+    /// Cookies the user just handed over, or `None` to forget them: whatever was
+    /// known about the previous ones no longer applies.
+    pub async fn set_youtube_cookies(
+        &self,
+        user_id: Uuid,
+        ciphertext: Option<&[u8]>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            update users
+            set youtube_cookies = $2, youtube_cookies_expired = false,
+                youtube_cookies_checked_at = null
+            where id = $1
+            "#,
+        )
+        .bind(user_id)
+        .bind(ciphertext)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The same cookies as rotated by YouTube during a download. Says nothing about
+    /// whether they still identify the user, and must not bring back cookies that
+    /// were removed while the download ran.
+    pub async fn refresh_youtube_cookies(&self, user_id: Uuid, ciphertext: &[u8]) -> Result<()> {
+        sqlx::query(
+            "update users set youtube_cookies = $2 where id = $1 and youtube_cookies is not null",
+        )
+        .bind(user_id)
+        .bind(ciphertext)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record YouTube's verdict on the user's cookies.
+    pub async fn mark_youtube_cookies(&self, user_id: Uuid, expired: bool) -> Result<()> {
+        sqlx::query(
+            r#"
+            update users
+            set youtube_cookies_expired = $2, youtube_cookies_checked_at = now()
+            where id = $1 and youtube_cookies is not null
+            "#,
+        )
+        .bind(user_id)
+        .bind(expired)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// (has cookies, they were rejected, when that was last known).
+    pub async fn youtube_cookie_state(
+        &self,
+        user_id: Uuid,
+    ) -> Result<(bool, bool, Option<DateTime<Utc>>)> {
+        Ok(sqlx::query_as(
+            r#"
+            select youtube_cookies is not null, youtube_cookies_expired, youtube_cookies_checked_at
+            from users where id = $1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     pub async fn delete_session(&self, token_hash: &str) -> Result<()> {

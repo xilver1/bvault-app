@@ -29,6 +29,24 @@ pub struct User {
     pub created_at: DateTime<Utc>,
 }
 
+/// A live login, as the request it authenticates sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A login as its owner sees it in the list of devices.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct DeviceSession {
+    pub id: Uuid,
+    pub device_name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
 /// A playlist header. Membership (the hash set) is fetched separately.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Playlist {

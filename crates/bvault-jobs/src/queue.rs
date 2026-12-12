@@ -293,6 +293,32 @@ impl Queue {
         Ok(rows.into_iter().collect())
     }
 
+    /// The most recent job for each of the given dedup keys that ever had one.
+    pub async fn latest(
+        &self,
+        kind: JobKind,
+        dedup_keys: &[String],
+    ) -> Result<HashMap<String, Job>> {
+        let jobs = sqlx::query_as::<_, Job>(
+            r#"
+            select distinct on (dedup_key)
+                   id, kind, dedup_key, payload, status, attempts, max_attempts,
+                   locked_until, last_error, created_at, finished_at, traceparent, result
+            from jobs
+            where kind = $1 and dedup_key = any($2)
+            order by dedup_key, id desc
+            "#,
+        )
+        .bind(kind)
+        .bind(dedup_keys)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(jobs
+            .into_iter()
+            .map(|job| (job.dedup_key.clone(), job))
+            .collect())
+    }
+
     /// The jobs of `kind` a user asked for (by the payload's `user_id`), unfinished
     /// ones first and then the most recently finished. Only the latest job per
     /// dedup key: a retry replaces the attempt it repeats.

@@ -2,12 +2,15 @@
 //! database (runs migrations), resolves playlists into analysis work, submits
 //! jobs, and reports batch progress by polling. Thin client, fat server.
 
+mod audio;
 mod config;
 mod error;
 mod routes;
+mod sessions;
 mod state;
 #[cfg(test)]
 mod tests;
+mod youtube;
 
 use std::sync::Arc;
 

@@ -55,18 +55,15 @@ paths:
       operationId: health
       summary: Liveness check
       description: |
-        Implemented: returns the plain text `ok`.
-        Proposed: returns JSON with `api_version` so clients can detect an outdated server.
+        `api_version` goes up when clients must change to keep working. Servers older than that
+        field answer with the plain text `ok`.
       security: []
       x-bvault-status: implemented
       responses:
         "200":
           description: Service is up.
           content:
-            text/plain:
-              schema: { type: string, const: ok }
             application/json:
-              x-bvault-status: proposed
               schema: { $ref: "#/components/schemas/HealthResponse" }
 
   /status:
@@ -146,7 +143,7 @@ paths:
       operationId: me
       summary: Validate the session and return the current user
       description: Also applies sliding expiration, so `expires_at` reflects any extension.
-      x-bvault-status: proposed
+      x-bvault-status: implemented
       responses:
         "200":
           description: Current user and session.
@@ -160,7 +157,7 @@ paths:
       tags: [auth]
       operationId: listSessions
       summary: List the user's open sessions (one per device)
-      x-bvault-status: proposed
+      x-bvault-status: implemented
       responses:
         "200":
           description: Open sessions, most recently used first.
@@ -176,7 +173,7 @@ paths:
       tags: [auth]
       operationId: revokeSession
       summary: Revoke one of the user's sessions (e.g. a lost phone)
-      x-bvault-status: proposed
+      x-bvault-status: implemented
       parameters:
         - $ref: "#/components/parameters/SessionId"
       responses:
@@ -189,11 +186,9 @@ paths:
       tags: [youtube]
       operationId: getYoutubeCookies
       summary: Read the stored YouTube cookies (decrypted)
-      description: |
-        Implemented: any session of the user can read them.
-        Proposed: restricted to internal callers (`X-Internal-Key`); clients never read them back.
+      description: For yt-dlp-ingest only. Clients never read them back.
       x-bvault-status: implemented
-      security: [{ bearer: [] }, { internalKey: [], internalUser: [] }]
+      security: [{ internalKey: [], internalUser: [] }]
       responses:
         "200":
           description: Netscape cookies.txt content.
@@ -219,13 +214,21 @@ paths:
       responses:
         "200": { description: Stored. Empty body. }
         "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [youtube]
+      operationId: deleteYoutubeCookies
+      summary: Forget the stored YouTube cookies
+      x-bvault-status: implemented
+      responses:
+        "204": { description: Forgotten (or there were none). }
+        "401": { $ref: "#/components/responses/Unauthorized" }
 
   /auth/youtube/status:
     get:
       tags: [youtube]
       operationId: youtubeCookieStatus
       summary: Whether the stored YouTube cookies are present and still accepted
-      x-bvault-status: proposed
+      x-bvault-status: implemented
       responses:
         "200":
           description: Cookie health.
@@ -358,33 +361,25 @@ paths:
       tags: [tracks]
       operationId: downloadTrackRaw
       summary: Stream the original audio file
-      description: |
-        Implemented: full body, `application/octet-stream`, no `Content-Length`, no ranges.
-        Proposed: `Accept-Ranges: bytes`, `206` partial responses, the real audio
-        `Content-Type`, `ETag` = track hash and `Cache-Control: private, immutable`.
-        Required for seeking in the streaming player and for resumable downloads.
+      description: A hash names one content forever, so responses are cacheable without limit.
       x-bvault-status: implemented
       parameters:
         - $ref: "#/components/parameters/TrackHash"
         - name: Range
           in: header
-          x-bvault-status: proposed
+          description: One range. Several at once are answered with 416.
           schema: { type: string, example: "bytes=1048576-" }
       responses:
         "200":
           description: Whole file.
           headers:
-            Content-Length: { schema: { type: integer }, x-bvault-status: proposed }
-            Accept-Ranges: { schema: { type: string, const: bytes }, x-bvault-status: proposed }
-            ETag: { schema: { type: string }, x-bvault-status: proposed }
+            Content-Length: { schema: { type: integer } }
+            Accept-Ranges: { schema: { type: string, const: bytes } }
+            ETag: { schema: { type: string } }
           content:
-            application/octet-stream:
-              schema: { type: string, contentMediaType: application/octet-stream }
             audio/*:
-              x-bvault-status: proposed
               schema: { type: string, contentMediaType: "audio/*" }
         "206":
-          x-bvault-status: proposed
           description: Requested byte range.
           headers:
             Content-Range: { schema: { type: string, example: "bytes 1048576-41234566/41234567" } }
@@ -394,8 +389,28 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "416":
-          x-bvault-status: proposed
           description: Range not satisfiable.
+
+  /tracks/{hash}/waveform:
+    get:
+      tags: [tracks]
+      operationId: trackWaveform
+      summary: The whole track at a glance, for a player
+      x-bvault-status: implemented
+      parameters:
+        - $ref: "#/components/parameters/TrackHash"
+      responses:
+        "200":
+          description: Four series of the same length.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Waveform" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such track, or it is not analyzed (yet).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   # ------------------------------------------------------------- playlists
   /playlists:
@@ -708,6 +723,55 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /ingest/ytdlp/batch:
+    post:
+      tags: [ingest, youtube]
+      operationId: ingestYtdlpBatch
+      summary: Download many videos, e.g. a whole YouTube playlist
+      description: |
+        Videos already in the library are added to `playlist_ids` without downloading them again.
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [videos]
+              properties:
+                videos:
+                  type: array
+                  maxItems: 1000
+                  items:
+                    type: object
+                    required: [url]
+                    properties:
+                      url: { type: string, format: uri }
+                      title: { type: [string, "null"] }
+                playlist_ids:
+                  type: array
+                  items: { type: string, format: uuid }
+                  description: The user's playlists the tracks join. 404 if any is not theirs.
+      responses:
+        "200":
+          description: What happened with the videos. The three add up to all of them.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [queued, reused, unknown]
+                properties:
+                  queued: { type: integer, description: Being downloaded. }
+                  reused: { type: integer, description: Already in the library; joined the playlists. }
+                  unknown:
+                    type: integer
+                    description: |
+                      Downloaded before the server recorded which track came out, so they are in
+                      the library but did not join the playlists.
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /ingest/ytdlp/completed:
     get:
       tags: [ingest, youtube]
@@ -754,7 +818,7 @@ paths:
       tags: [youtube]
       operationId: expandYoutubePlaylist
       summary: Expand a YouTube playlist URL into its entries (uses the user's cookies)
-      x-bvault-status: proposed
+      x-bvault-status: implemented
       parameters:
         - name: url
           in: query
@@ -768,13 +832,19 @@ paths:
               schema: { $ref: "#/components/schemas/YoutubePlaylist" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412":
+          description: YouTube needs the user to sign in (again).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /ytdlp/my-playlists:
     get:
       tags: [youtube]
       operationId: myYoutubePlaylists
       summary: The user's own YouTube playlists (requires valid cookies)
-      x-bvault-status: proposed
+      x-bvault-status: implemented
       responses:
         "200":
           description: Playlists (without entries).
@@ -1215,12 +1285,11 @@ components:
       example: ab12cd34ef56ab78
 
     HealthResponse:
-      x-bvault-status: proposed
       type: object
       required: [status, api_version]
       properties:
         status: { type: string, const: ok }
-        api_version: { type: integer, minimum: 1 }
+        api_version: { type: integer }
 
     # --- auth
     Credentials:
@@ -1230,7 +1299,6 @@ components:
         username: { type: string, minLength: 1 }
         password: { type: string, minLength: 8 }
         device_name:
-          x-bvault-status: proposed
           type: string
           maxLength: 100
           description: Label shown in the session list, e.g. "Pixel 8".
@@ -1244,7 +1312,6 @@ components:
         expires_at: { type: string, format: date-time }
 
     MeResponse:
-      x-bvault-status: proposed
       type: object
       required: [user_id, username, expires_at, session_id]
       properties:
@@ -1254,7 +1321,6 @@ components:
         expires_at: { type: string, format: date-time }
 
     SessionInfo:
-      x-bvault-status: proposed
       type: object
       required: [id, created_at, last_seen_at, expires_at, current]
       properties:
@@ -1265,6 +1331,16 @@ components:
         expires_at: { type: string, format: date-time }
         current: { type: boolean, description: True for the session making the request. }
 
+    Waveform:
+      type: object
+      required: [height, low, mid, high]
+      description: One value per column, 0 to 127. At most 400 columns.
+      properties:
+        height: { type: array, items: { type: integer }, description: Loudness. }
+        low: { type: array, items: { type: integer }, description: Bass. }
+        mid: { type: array, items: { type: integer } }
+        high: { type: array, items: { type: integer } }
+
     YoutubeCookies:
       type: object
       required: [cookies_txt]
@@ -1272,7 +1348,6 @@ components:
         cookies_txt: { type: string, description: Netscape cookies.txt format. }
 
     YoutubeCookieStatus:
-      x-bvault-status: proposed
       type: object
       required: [status]
       properties:
@@ -1442,7 +1517,6 @@ components:
         finished_at: { type: [string, "null"], format: date-time }
 
     YoutubePlaylistSummary:
-      x-bvault-status: proposed
       type: object
       required: [title, url]
       properties:
@@ -1452,7 +1526,6 @@ components:
         thumbnail: { type: [string, "null"], format: uri }
 
     YoutubePlaylist:
-      x-bvault-status: proposed
       type: object
       required: [title, url, entries]
       properties:

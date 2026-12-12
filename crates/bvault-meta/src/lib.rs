@@ -11,7 +11,7 @@
 mod model;
 mod queries;
 
-pub use model::{Batch, Playlist, SearchResult, Track, User};
+pub use model::{Batch, DeviceSession, Playlist, SearchResult, Session, Track, User};
 pub use queries::Meta;
 
 use thiserror::Error;

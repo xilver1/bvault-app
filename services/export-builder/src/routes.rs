@@ -57,13 +57,15 @@ impl FromRequestParts<AppState> for AuthUser {
             .and_then(|h| h.strip_prefix("Bearer "))
             .ok_or(ExportError::Unauthorized)?;
 
-        let user_id = state
+        let session = state
             .meta
-            .lookup_session(&bvault_auth::hash_token(token))
+            .lookup_session(&bvault_auth::hash_token(token), state.config.session_ttl)
             .await?
             .ok_or(ExportError::Unauthorized)?;
 
-        Ok(AuthUser { id: user_id })
+        Ok(AuthUser {
+            id: session.user_id,
+        })
     }
 }
 

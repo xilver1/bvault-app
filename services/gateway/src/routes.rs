@@ -1,25 +1,22 @@
 use std::collections::HashMap;
 
-use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
-use tracing::Instrument;
 use uuid::Uuid;
 
 use bvault_jobs::{AnalysisJob, Job, JobKind, JobStatus, YtDlpIngestJob};
-use bvault_meta::{Playlist, SearchResult, Track};
+use bvault_meta::{Playlist, Session, Track};
 use bvault_store::{ArtifactStore, RawStore};
 
 use crate::error::{ApiResult, GatewayError};
 use crate::state::AppState;
+use crate::{audio, sessions, youtube};
 
 /// Audio uploads are large (lossless DJ files, not just mp3), so the upload
 /// route opts out of axum's 2 MiB default. Other routes keep the small default.
@@ -34,10 +31,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/logout", post(logout))
         .route(
             "/auth/youtube/cookies",
-            get(get_youtube_cookies).post(set_youtube_cookies),
+            get(youtube::get_cookies)
+                .post(youtube::set_cookies)
+                .delete(youtube::delete_cookies),
         )
+        .route("/auth/youtube/status", get(youtube::cookie_status))
+        .route("/auth/me", get(sessions::me))
+        .route("/auth/sessions", get(sessions::list))
+        .route("/auth/sessions/{id}", delete(sessions::revoke))
         .route("/tracks", get(list_tracks).post(register_track))
-        .route("/tracks/{hash}/raw", get(download_track_raw))
+        .route("/tracks/{hash}/raw", get(audio::raw))
+        .route("/tracks/{hash}/waveform", get(audio::waveform))
         .route("/playlists", get(list_playlists).post(create_playlist))
         .route(
             "/playlists/{id}",
@@ -59,8 +63,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/ingest/gdrive", post(ingest_gdrive))
         .route("/ingest/ytdlp", get(list_ytdlp).post(ingest_ytdlp))
+        .route("/ingest/ytdlp/batch", post(youtube::ingest_batch))
         .route("/ingest/ytdlp/completed", get(completed_ytdlp))
-        .route("/search", get(search_ytdlp))
+        .route("/search", get(youtube::search))
+        .route("/ytdlp/playlist", get(youtube::playlist))
+        .route("/ytdlp/my-playlists", get(youtube::my_playlists))
         .route("/jobs/{id}", get(get_job))
         .route("/internal/jobs/{id}", post(report_job))
         .route("/internal/jobs/claim", post(claim_job))
@@ -76,8 +83,11 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn health() -> &'static str {
-    "ok"
+/// Bumped when a client must change to keep working, not when something is added.
+const API_VERSION: u32 = 1;
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok", "api_version": API_VERSION }))
 }
 
 #[derive(Serialize)]
@@ -123,6 +133,8 @@ async fn get_status(
 
 pub struct AuthUser {
     pub id: Uuid,
+    /// Null for another service acting for the user, which has no session.
+    pub session: Option<Session>,
 }
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -143,7 +155,7 @@ impl FromRequestParts<AppState> for AuthUser {
                         parts.headers.get("x-user-id").and_then(|v| v.to_str().ok())
                     {
                         if let Ok(id) = Uuid::parse_str(user_id_str) {
-                            return Ok(AuthUser { id });
+                            return Ok(AuthUser { id, session: None });
                         }
                     }
                 }
@@ -161,13 +173,16 @@ impl FromRequestParts<AppState> for AuthUser {
             .ok_or(GatewayError::Unauthorized)?;
 
         let token_hash = bvault_auth::hash_token(token);
-        let user_id = state
+        let session = state
             .meta
-            .lookup_session(&token_hash)
+            .lookup_session(&token_hash, state.config.session_ttl)
             .await?
             .ok_or(GatewayError::Unauthorized)?;
 
-        Ok(AuthUser { id: user_id })
+        Ok(AuthUser {
+            id: session.user_id,
+            session: Some(session),
+        })
     }
 }
 
@@ -199,6 +214,23 @@ impl FromRequestParts<AppState> for InternalAuth {
 struct Credentials {
     username: String,
     password: String,
+    /// How the user will recognise this session in their list of devices.
+    #[serde(default)]
+    device_name: Option<String>,
+}
+
+impl Credentials {
+    /// Trimmed and capped, since it is shown back as is.
+    fn device(&self) -> Option<String> {
+        let name: String = self
+            .device_name
+            .as_deref()?
+            .trim()
+            .chars()
+            .take(80)
+            .collect();
+        (!name.is_empty()).then_some(name)
+    }
 }
 
 #[derive(Serialize)]
@@ -224,7 +256,7 @@ async fn register(
     let hash = bvault_auth::hash_password(&c.password)
         .map_err(|e| GatewayError::Internal(e.to_string()))?;
     let user_id = st.meta.create_user(username, &hash).await?;
-    Ok(Json(issue_session(&st, user_id).await?))
+    Ok(Json(issue_session(&st, user_id, c.device()).await?))
 }
 
 async fn login(
@@ -239,7 +271,7 @@ async fn login(
             return Err(GatewayError::Unauthorized);
         }
     };
-    Ok(Json(issue_session(&st, user_id).await?))
+    Ok(Json(issue_session(&st, user_id, c.device()).await?))
 }
 
 async fn logout(State(st): State<AppState>, headers: HeaderMap) -> ApiResult<StatusCode> {
@@ -251,13 +283,22 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> ApiResult<Sta
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn issue_session(st: &AppState, user_id: Uuid) -> ApiResult<SessionResponse> {
+async fn issue_session(
+    st: &AppState,
+    user_id: Uuid,
+    device: Option<String>,
+) -> ApiResult<SessionResponse> {
     let token = bvault_auth::generate_token();
     let ttl = chrono::Duration::from_std(st.config.session_ttl)
         .unwrap_or_else(|_| chrono::Duration::days(30));
     let expires_at = Utc::now() + ttl;
     st.meta
-        .create_session(&bvault_auth::hash_token(&token), user_id, expires_at)
+        .create_session(
+            &bvault_auth::hash_token(&token),
+            user_id,
+            expires_at,
+            device.as_deref(),
+        )
         .await?;
     Ok(SessionResponse {
         token,
@@ -462,34 +503,6 @@ async fn register_track(
         )
         .await?;
     Ok(Json(serde_json::json!({ "hash": t.hash })))
-}
-
-async fn download_track_raw(
-    user: AuthUser,
-    State(st): State<AppState>,
-    Path(hash): Path<String>,
-) -> ApiResult<impl IntoResponse> {
-    let track = st
-        .meta
-        .get_track_by_hash(user.id, &hash)
-        .await?
-        .ok_or(GatewayError::NotFound)?;
-
-    let path = st
-        .raw
-        .resolve(&track.raw_location)
-        .map_err(|e| GatewayError::Internal(e.to_string()))?;
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| GatewayError::Internal(e.to_string()))?;
-
-    let stream = ReaderStream::new(file);
-    let body = Body::from_stream(stream);
-
-    Ok((
-        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
-        body,
-    ))
 }
 
 // ---- playlists ----------------------------------------------------------
@@ -1052,16 +1065,6 @@ struct YtDlpIngestResponse {
     status: String,
 }
 
-#[derive(Deserialize)]
-struct SearchQuery {
-    q: String,
-    #[serde(default = "default_search_limit")]
-    limit: i64,
-}
-fn default_search_limit() -> i64 {
-    10
-}
-
 /// Trigger yt-dlp microservice audio extraction and ingestion.
 async fn ingest_ytdlp(
     user: AuthUser,
@@ -1093,14 +1096,7 @@ async fn ingest_ytdlp(
         .await?;
 
     if !req.playlist_ids.is_empty() {
-        st.meta
-            .add_job_playlists(user.id, job_id, &req.playlist_ids)
-            .await?;
-        // The job may be an earlier request's, finished just before the line
-        // above: report_job then found no playlists, so it falls to us.
-        if let Some(hash) = st.queue.get(job_id).await?.as_ref().and_then(produced_hash) {
-            st.meta.file_job_track(user.id, job_id, hash).await?;
-        }
+        youtube::file_when_done(&st, user.id, job_id, &req.playlist_ids).await?;
     }
 
     Ok(Json(YtDlpIngestResponse {
@@ -1197,7 +1193,7 @@ async fn list_ytdlp(
 }
 
 /// Content hash of the track a succeeded yt-dlp job left in the library.
-fn produced_hash(job: &Job) -> Option<&str> {
+pub(crate) fn produced_hash(job: &Job) -> Option<&str> {
     job.result.as_ref()?.0.get("hash")?.as_str()
 }
 
@@ -1269,7 +1265,7 @@ async fn report_job(
     if r.ok {
         match r.result {
             Some(result) => {
-                // In this order: see the matching half in ingest_ytdlp.
+                // In this order: see the matching half in youtube::file_when_done.
                 st.queue.complete_with(id, &result).await?;
                 if let Some(hash) = result.get("hash").and_then(|h| h.as_str()) {
                     st.meta.file_job_track(user.id, id, hash).await?;
@@ -1278,9 +1274,11 @@ async fn report_job(
             None => st.queue.complete(id).await?,
         }
     } else {
-        st.queue
-            .mark_dead(id, r.error.as_deref().unwrap_or("yt-dlp ingest failed"))
-            .await?;
+        let error = r.error.as_deref().unwrap_or("yt-dlp ingest failed");
+        st.queue.mark_dead(id, error).await?;
+        if youtube::rejects_cookies(error) {
+            st.meta.mark_youtube_cookies(user.id, true).await?;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1326,113 +1324,4 @@ async fn claim_job(
     } else {
         Ok(StatusCode::NO_CONTENT.into_response())
     }
-}
-
-async fn search_ytdlp(
-    _user: AuthUser,
-    State(st): State<AppState>,
-    Query(query): Query<SearchQuery>,
-) -> ApiResult<Json<Vec<SearchResult>>> {
-    let service_url = st
-        .config
-        .yt_dlp_service_url
-        .as_deref()
-        .ok_or_else(|| GatewayError::BadRequest("yt-dlp service not configured".into()))?;
-
-    // A `client` span, which is the outgoing half of this dependency's
-    // service-graph edge and what gives Tempo a per-dependency error rate and
-    // latency for "is yt-dlp-ingest healthy?". The route is the template, not
-    // the query — `q` is user text and would be unbounded cardinality.
-    let span = bvault_telemetry::client_span("GET", "yt-dlp-ingest", "/search");
-
-    let sent = async {
-        let mut req = st
-            .http
-            .get(format!("{}/search", service_url.trim_end_matches('/')))
-            .query(&[("q", &query.q), ("limit", &query.limit.to_string())]);
-
-        if let Some(key) = &st.config.internal_api_key {
-            req = req.header("X-Internal-Key", key); // symmetric internal auth
-        }
-        // Injected from inside the client span so the callee's server span
-        // becomes its child — that parent-child link is what Tempo pairs on.
-        // Internal hops only; third-party calls (Drive, YouTube) get no trace
-        // headers.
-        if let Some(traceparent) = bvault_telemetry::current_traceparent() {
-            req = req.header(bvault_telemetry::TRACEPARENT, traceparent);
-        }
-        req.send().await
-    }
-    .instrument(span.clone())
-    .await;
-
-    let resp = match sent {
-        Ok(resp) => {
-            bvault_telemetry::record_client_outcome(&span, Some(resp.status().as_u16()));
-            resp
-        }
-        Err(e) => {
-            // Never reached the service at all — no status to record.
-            bvault_telemetry::record_client_outcome(&span, None);
-            return Err(GatewayError::Internal(format!("yt-dlp search error: {e}")));
-        }
-    };
-    if !resp.status().is_success() {
-        return Err(GatewayError::Internal(
-            "yt-dlp search request failed".into(),
-        ));
-    }
-    let results = resp
-        .json()
-        .await
-        .map_err(|e| GatewayError::Internal(format!("yt-dlp search parse error: {e}")))?;
-    Ok(Json(results))
-}
-
-#[derive(Serialize)]
-struct CookieResponse {
-    cookies_txt: String,
-}
-
-#[derive(Deserialize)]
-struct CookieRequest {
-    cookies_txt: String,
-}
-
-async fn get_youtube_cookies(
-    user: AuthUser,
-    State(st): State<AppState>,
-) -> ApiResult<Json<CookieResponse>> {
-    let row: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT youtube_cookies FROM users WHERE id = $1")
-            .bind(user.id)
-            .fetch_one(st.meta.pool())
-            .await
-            .map_err(|e| GatewayError::Internal(e.to_string()))?;
-
-    let ciphertext = row.ok_or_else(|| GatewayError::NotFound)?;
-
-    let cookies_txt = bvault_auth::decrypt_cookie(&ciphertext, &st.config.cookie_encryption_key)
-        .map_err(|e| GatewayError::Internal(format!("Failed to decrypt cookies: {e}")))?;
-
-    Ok(Json(CookieResponse { cookies_txt }))
-}
-
-async fn set_youtube_cookies(
-    user: AuthUser,
-    State(st): State<AppState>,
-    Json(payload): Json<CookieRequest>,
-) -> ApiResult<StatusCode> {
-    let ciphertext =
-        bvault_auth::encrypt_cookie(&payload.cookies_txt, &st.config.cookie_encryption_key)
-            .map_err(|e| GatewayError::Internal(format!("Failed to encrypt cookies: {e}")))?;
-
-    sqlx::query("UPDATE users SET youtube_cookies = $1 WHERE id = $2")
-        .bind(ciphertext)
-        .bind(user.id)
-        .execute(st.meta.pool())
-        .await
-        .map_err(|e| GatewayError::Internal(e.to_string()))?;
-
-    Ok(StatusCode::OK)
 }

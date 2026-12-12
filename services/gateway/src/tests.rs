@@ -1,4 +1,4 @@
-//! Library, playlist and download endpoints (Android milestones M4 and M12a), driven through the
+//! The endpoints the Android app is built on, driven through the
 //! real router against a real Postgres. `#[sqlx::test]` gives every test its own
 //! freshly migrated database, so they need a server to create it on:
 //!
@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use axum::Router;
+use axum::http::{Request, Response, StatusCode};
+use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -39,6 +39,10 @@ struct Server {
 
 impl Server {
     fn new(pool: PgPool) -> Self {
+        Self::with_youtube(pool, "http://unused.invalid")
+    }
+
+    fn with_youtube(pool: PgPool, yt_dlp_service_url: &str) -> Self {
         let stores = TempDir::new().unwrap();
         let (raw, artifacts) = (stores.path().join("raw"), stores.path().join("artifacts"));
         std::fs::create_dir_all(&raw).unwrap();
@@ -55,7 +59,7 @@ impl Server {
                 db_max_connections: 5,
                 analysis_max_attempts: 1,
                 session_ttl: Duration::from_secs(60),
-                yt_dlp_service_url: Some("http://unused.invalid".into()),
+                yt_dlp_service_url: Some(yt_dlp_service_url.into()),
                 internal_api_key: Some(KEY.into()),
                 cookie_encryption_key: [0; 32],
             }),
@@ -119,6 +123,43 @@ impl Server {
         (
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A request as a client makes it, with headers and raw bytes back.
+    async fn send(&self, token: &str, request: axum::http::request::Builder) -> Response<Vec<u8>> {
+        let request = request
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (parts, body) = self
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .unwrap()
+            .into_parts();
+        Response::from_parts(parts, body.collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    async fn send_json(&self, token: &str, method: &str, path: &str) -> (StatusCode, Value) {
+        let response = self
+            .send(token, Request::builder().method(method).uri(path))
+            .await;
+        (
+            response.status(),
+            serde_json::from_slice(response.body()).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Registers (or logs in) over HTTP; returns the token and the user.
+    async fn login(&self, path: &str, name: &str, device: Value) -> (String, Uuid) {
+        let body = json!({"username": name, "password": "password1", "device_name": device});
+        let (status, session) = self.call(Uuid::nil(), "POST", path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        (
+            session["token"].as_str().unwrap().into(),
+            session["user_id"].as_str().unwrap().parse().unwrap(),
         )
     }
 
@@ -544,4 +585,409 @@ async fn the_cli_contract_still_holds(pool: PgPool) {
     assert_eq!(s.get(user, &path).await.1["status"], "succeeded");
     let (_, completed) = s.get(user, "/ingest/ytdlp/completed").await;
     assert_eq!(completed, json!(["https://yt/1"]));
+}
+
+// ---- audio (M5) ------------------------------------------------------------------
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn audio_is_served_whole_or_by_ranges(pool: PgPool) {
+    let s = Server::new(pool);
+    let (token, user) = s.login("/auth/register", "dj", Value::Null).await;
+    let audio: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+    let location = s.state.raw.write("aa11", "mp3", &audio).unwrap();
+    s.state
+        .meta
+        .upsert_track(user, "aa11", &location, None, None)
+        .await
+        .unwrap();
+    let get = |range: Option<&str>| {
+        let mut request = Request::builder().uri("/tracks/aa11/raw");
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        s.send(&token, request)
+    };
+
+    let whole = get(None).await;
+    assert_eq!(whole.status(), StatusCode::OK);
+    assert_eq!(whole.body(), &audio);
+    let header = |name: &str| whole.headers()[name].to_str().unwrap();
+    assert_eq!(header("content-length"), "5000");
+    assert_eq!(header("accept-ranges"), "bytes");
+    assert_eq!(header("content-type"), "audio/mpeg");
+    assert_eq!(header("etag"), "\"aa11\"");
+
+    let part = get(Some("bytes=100-199")).await;
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.body(), &audio[100..200]);
+    assert_eq!(part.headers()["content-range"], "bytes 100-199/5000");
+    // What a player asks for after a seek.
+    assert_eq!(get(Some("bytes=4990-")).await.body(), &audio[4990..]);
+
+    let beyond = get(Some("bytes=9000-")).await;
+    assert_eq!(beyond.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    let (stranger, _) = s.login("/auth/register", "other", Value::Null).await;
+    let theirs = s
+        .send(&stranger, Request::builder().uri("/tracks/aa11/raw"))
+        .await;
+    assert_eq!(theirs.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_waveform_exists_once_analyzed(pool: PgPool) {
+    let s = Server::new(pool);
+    let user = s.user("dj").await;
+    s.track(user, "aa11", "One").await;
+    let path = "/tracks/aa11/waveform";
+    assert_eq!(s.get(user, path).await.0, StatusCode::NOT_FOUND);
+
+    let column =
+        json!({"height": 90, "luminance": 1, "blue": 2, "red": 60, "green": 30, "blue2": 12});
+    let analysis = json!({"waveform": {"color_preview": {"columns": vec![column; 1200]}, "detail": {"entries": []}}});
+    let bytes = analysis.to_string();
+    s.state
+        .artifacts
+        .put("aa11", &[("analysis.json", bytes.as_bytes())])
+        .unwrap();
+    let (status, waveform) = s.get(user, path).await;
+    assert_eq!(status, StatusCode::OK);
+    for (series, value) in [("height", 90), ("low", 60), ("mid", 30), ("high", 12)] {
+        assert_eq!(waveform[series], json!(vec![value; 400]), "{series}");
+    }
+
+    let stranger = s.user("other").await;
+    assert_eq!(s.get(stranger, path).await.0, StatusCode::NOT_FOUND);
+}
+
+// ---- sessions (M3) ----------------------------------------------------------------
+
+/// The session TTL is 60 s in these tests.
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_session_in_use_does_not_expire(pool: PgPool) {
+    let s = Server::new(pool);
+    let (token, _) = s.login("/auth/register", "dj", Value::Null).await;
+    let left = |seconds: i32| {
+        sqlx::query("update sessions set expires_at = now() + make_interval(secs => $1)")
+            .bind(f64::from(seconds))
+            .execute(&s.pool)
+    };
+    let remaining = || async {
+        let (status, me) = s.send_json(&token, "GET", "/auth/me").await;
+        (status == StatusCode::OK).then(|| {
+            let expires: chrono::DateTime<chrono::Utc> =
+                me["expires_at"].as_str().unwrap().parse().unwrap();
+            (expires - chrono::Utc::now()).num_seconds()
+        })
+    };
+
+    left(40).await.unwrap(); // over half: left alone
+    assert!((38..=40).contains(&remaining().await.unwrap()));
+    left(20).await.unwrap(); // under half: renewed
+    assert!((58..=60).contains(&remaining().await.unwrap()));
+    left(-1).await.unwrap(); // too late
+    assert_eq!(remaining().await, None);
+    assert_eq!(remaining().await, None);
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn no_session_outlives_a_year(pool: PgPool) {
+    let s = Server::new(pool);
+    let (token, _) = s.login("/auth/register", "dj", Value::Null).await;
+    // Logged in 365 days ago but for ten seconds.
+    sqlx::query(
+        "update sessions set created_at = now() - interval '365 days' + interval '10 seconds',
+                             expires_at = now() + interval '5 seconds'",
+    )
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let (_, me) = s.send_json(&token, "GET", "/auth/me").await;
+    let expires: chrono::DateTime<chrono::Utc> =
+        me["expires_at"].as_str().unwrap().parse().unwrap();
+    assert!((8..=10).contains(&(expires - chrono::Utc::now()).num_seconds()));
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_lost_phone_can_be_signed_out(pool: PgPool) {
+    let s = Server::new(pool);
+    let (phone, user) = s
+        .login("/auth/register", "dj", json!("  Google Pixel 8 "))
+        .await;
+    let (tablet, _) = s.login("/auth/login", "dj", json!("Tablet")).await;
+    let (stranger, _) = s.login("/auth/register", "other", Value::Null).await;
+
+    let (_, me) = s.send_json(&tablet, "GET", "/auth/me").await;
+    assert_eq!(me["username"], "dj");
+    assert_eq!(me["user_id"], json!(user));
+
+    let (_, sessions) = s.send_json(&tablet, "GET", "/auth/sessions").await;
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|one| one.get("token_hash").is_none()));
+    let of = |name: &str| {
+        sessions
+            .iter()
+            .find(|one| one["device_name"] == name)
+            .unwrap()
+    };
+    assert_eq!(of("Tablet")["current"], true);
+    assert_eq!(of("Tablet")["id"], me["session_id"]);
+    assert_eq!(of("Google Pixel 8")["current"], false);
+
+    let lost = format!(
+        "/auth/sessions/{}",
+        of("Google Pixel 8")["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        s.send_json(&stranger, "DELETE", &lost).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        s.send_json(&phone, "GET", "/tracks").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        s.send_json(&tablet, "DELETE", &lost).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        s.send_json(&phone, "GET", "/tracks").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        s.send_json(&tablet, "GET", "/tracks").await.0,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn health_names_the_api_version(pool: PgPool) {
+    let health = Server::new(pool).get(Uuid::nil(), "/health").await;
+    let expected = json!({"status": "ok", "api_version": 1});
+    assert_eq!(health, (StatusCode::OK, expected));
+}
+
+// ---- YouTube playlists and cookies (M12b) -------------------------------------------
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_batch_downloads_only_what_is_missing(pool: PgPool) {
+    let s = Server::new(pool);
+    let user = s.user("dj").await;
+    let set = s.playlist(user, "Set", &[]).await;
+
+    // One whose track is known, one from before that was recorded, one deleted since.
+    let known = s.download(user, "https://yt/known", &[]).await;
+    s.track(user, "aa11", "Known").await;
+    s.report(user, known, json!({"ok": true, "result": {"hash": "aa11"}}))
+        .await;
+    let old = s.download(user, "https://yt/old", &[]).await;
+    s.report(user, old, json!({"ok": true})).await;
+    let deleted = s.download(user, "https://yt/deleted", &[]).await;
+    s.report(
+        user,
+        deleted,
+        json!({"ok": true, "result": {"hash": "dd44"}}),
+    )
+    .await;
+
+    let videos: Vec<Value> = ["known", "old", "deleted", "new"]
+        .iter()
+        .map(|v| json!({"url": format!("https://yt/{v}"), "title": v}))
+        .collect();
+    let body = json!({"videos": videos, "playlist_ids": [set]});
+    let path = "/ingest/ytdlp/batch";
+    let (status, answer) = s.call(user, "POST", path, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer, json!({"queued": 2, "reused": 1, "unknown": 1}));
+
+    let members = format!("/playlists/{set}/tracks");
+    assert_eq!(column(&s.get(user, &members).await.1, "hash"), ["aa11"]);
+
+    // The rest join as they finish, and asking again queues nothing twice.
+    s.call(user, "POST", path, Some(body)).await;
+    let downloads = s.downloads(user).await;
+    let pending: Vec<&Value> = downloads
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["status"] == "pending")
+        .collect();
+    assert_eq!(pending.len(), 2);
+    let new = pending.iter().find(|d| d["title"] == "new").unwrap();
+    s.track(user, "bb22", "New").await;
+    let report = json!({"ok": true, "result": {"hash": "bb22"}});
+    s.report(user, new["job_id"].as_i64().unwrap(), report)
+        .await;
+    assert_eq!(
+        column(&s.get(user, &members).await.1, "hash"),
+        ["aa11", "bb22"]
+    );
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_batch_respects_its_limits(pool: PgPool) {
+    let s = Server::new(pool);
+    let (user, other) = (s.user("dj").await, s.user("other").await);
+    let theirs = s.playlist(other, "Theirs", &[]).await;
+    let path = "/ingest/ytdlp/batch";
+    let body = json!({"videos": [{"url": "https://yt/1"}], "playlist_ids": [theirs]});
+    assert_eq!(
+        s.call(user, "POST", path, Some(body)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let body = json!({"videos": vec![json!({"url": "https://yt/1"}); 1001]});
+    assert_eq!(
+        s.call(user, "POST", path, Some(body)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(s.downloads(user).await, json!([]));
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn cookies_go_in_but_never_out_to_a_client(pool: PgPool) {
+    let s = Server::new(pool);
+    let (token, user) = s.login("/auth/register", "dj", Value::Null).await;
+    let path = "/auth/youtube/cookies";
+    let status = || async {
+        let (_, answer) = s.send_json(&token, "GET", "/auth/youtube/status").await;
+        answer["status"].as_str().unwrap().to_string()
+    };
+    let hand_over = |cookies: &str| {
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"cookies_txt": cookies}).to_string()))
+            .unwrap();
+        s.app.clone().oneshot(request)
+    };
+    assert_eq!(status().await, "missing");
+    assert_eq!(hand_over("mine").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(status().await, "ok");
+
+    // Only the download service, acting for the user, can read them.
+    assert_eq!(
+        s.send_json(&token, "GET", path).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(s.get(user, path).await.1, json!({"cookies_txt": "mine"}));
+
+    // A download YouTube blocks says they expired; one that fails for its own
+    // reasons doesn't.
+    let job = s.download(user, "https://yt/1", &[]).await;
+    s.report(user, job, json!({"ok": false, "error": "Private video"}))
+        .await;
+    assert_eq!(status().await, "ok");
+    let job = s.download(user, "https://yt/2", &[]).await;
+    let blocked = "ERROR: [youtube] x: Sign in to confirm you\u{2019}re not a bot. Use --cookies";
+    s.report(user, job, json!({"ok": false, "error": blocked}))
+        .await;
+    assert_eq!(status().await, "expired");
+
+    // The service handing back rotated cookies is no proof they work again...
+    let rotated = json!({"cookies_txt": "rotated"});
+    s.call(user, "POST", path, Some(rotated.clone())).await;
+    assert_eq!(s.get(user, path).await.1, rotated);
+    assert_eq!(status().await, "expired");
+    // ...but the user signing in again is a fresh start.
+    hand_over("new").await.unwrap();
+    assert_eq!(status().await, "ok");
+
+    // Disconnected, a download still running can't bring them back.
+    assert_eq!(
+        s.send_json(&token, "DELETE", path).await.0,
+        StatusCode::NO_CONTENT
+    );
+    s.call(user, "POST", path, Some(rotated)).await;
+    assert_eq!(status().await, "missing");
+    assert_eq!(s.get(user, path).await.0, StatusCode::NOT_FOUND);
+}
+
+/// Stands in for yt-dlp-ingest. Answers as told by the query, or with what it got.
+async fn fake_youtube() -> String {
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use std::collections::HashMap;
+
+    async fn playlist(
+        headers: HeaderMap,
+        Query(query): Query<HashMap<String, String>>,
+    ) -> axum::response::Response {
+        match query["url"].as_str() {
+            "gone" => StatusCode::NOT_FOUND.into_response(),
+            "private" => StatusCode::PRECONDITION_FAILED.into_response(),
+            "video" => StatusCode::BAD_REQUEST.into_response(),
+            "broken" => StatusCode::BAD_GATEWAY.into_response(),
+            url => Json(json!({"title": headers["x-user-id"].to_str().unwrap(), "url": url, "entries": [
+                {"title": "One", "url": "https://yt/1", "duration_secs": null, "uploader": "U", "thumbnail": null, "video_id": "1"}
+            ]}))
+            .into_response(),
+        }
+    }
+    // Signed in the first time, signed out from then on.
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    async fn mine() -> axum::response::Response {
+        if ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            StatusCode::PRECONDITION_FAILED.into_response()
+        } else {
+            Json(json!([{"title": "Techno", "url": "https://yt/list", "entry_count": null}]))
+                .into_response()
+        }
+    }
+    let app = Router::new()
+        .route("/playlist", get(playlist))
+        .route("/my-playlists", get(mine));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn youtube_playlists_are_read_as_the_user(pool: PgPool) {
+    let s = Server::with_youtube(pool, &fake_youtube().await);
+    let user = s.user("dj").await;
+    let read = |url: &str| {
+        let path = format!("/ytdlp/playlist?url={url}");
+        let s = &s;
+        async move { s.get(user, &path).await }
+    };
+    let (status, playlist) = read("ok").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(playlist["title"], user.to_string()); // whose cookies to use
+    assert_eq!(column(&playlist["entries"], "video_id"), ["1"]);
+    assert_eq!(read("gone").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(read("private").await.0, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(read("video").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(read("broken").await.0, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Without cookies YouTube isn't even asked.
+    let mine = "/ytdlp/my-playlists";
+    assert_eq!(s.get(user, mine).await.0, StatusCode::PRECONDITION_FAILED);
+    s.state
+        .meta
+        .set_youtube_cookies(user, Some(b"sealed"))
+        .await
+        .unwrap();
+    let cookies = || async { s.get(user, "/auth/youtube/status").await.1 };
+    assert_eq!(cookies().await, json!({"status": "ok", "checked_at": null}));
+    assert_eq!(column(&s.get(user, mine).await.1, "title"), ["Techno"]);
+    assert_eq!(cookies().await["status"], "ok");
+    assert!(cookies().await["checked_at"].is_string());
+    assert_eq!(s.get(user, mine).await.0, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(cookies().await["status"], "expired");
 }

@@ -19,6 +19,8 @@ pub struct Config {
     pub db_max_connections: u32,
     /// Abandoned exports older than this are swept.
     pub export_ttl: Duration,
+    /// Must match the gateway's: whichever sees a session extends it by this.
+    pub session_ttl: Duration,
 }
 
 impl Config {
@@ -31,6 +33,7 @@ impl Config {
             staging_root: required("STAGING_ROOT")?.into(),
             db_max_connections: optional("DB_MAX_CONNECTIONS", "5").parse()?,
             export_ttl: Duration::from_secs(optional("EXPORT_TTL_SECONDS", "86400").parse()?),
+            session_ttl: Duration::from_secs(optional("SESSION_TTL_SECONDS", "2592000").parse()?),
         })
     }
 }
