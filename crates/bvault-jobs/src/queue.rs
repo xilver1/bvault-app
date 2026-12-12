@@ -12,6 +12,7 @@
 //! (failed). The only concession here is [`Queue::count_dead`], a generic
 //! "how many of these hashes are dead" probe over a plain hash list.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -33,7 +34,8 @@ impl Queue {
         let job = sqlx::query_as::<_, Job>(
             r#"
             select id, kind, dedup_key, payload, status, attempts,
-                   max_attempts, locked_until, last_error, created_at, traceparent
+                   max_attempts, locked_until, last_error, created_at, finished_at,
+                   traceparent, result
             from jobs where id = $1
             "#,
         )
@@ -153,7 +155,8 @@ impl Queue {
                 limit 1
             )
             returning id, kind, dedup_key, payload, status, attempts,
-                      max_attempts, locked_until, last_error, created_at, traceparent
+                      max_attempts, locked_until, last_error, created_at, finished_at,
+                   traceparent, result
             "#,
         )
         .bind(kind)
@@ -197,6 +200,23 @@ impl Queue {
         Ok(())
     }
 
+    /// [`Queue::complete`], keeping what the job produced so clients can find it.
+    pub async fn complete_with(&self, job_id: i64, result: &serde_json::Value) -> Result<()> {
+        sqlx::query(
+            r#"
+            update jobs
+            set status = 'succeeded', result = $2, locked_until = null,
+                finished_at = now(), updated_at = now()
+            where id = $1
+            "#,
+        )
+        .bind(job_id)
+        .bind(result)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Record a failure. Retryable (back to `pending`) until `attempts` reaches
     /// `max_attempts`, then parked as `dead` for inspection rather than looping.
     /// `attempts` was already incremented at claim time.
@@ -204,7 +224,9 @@ impl Queue {
         sqlx::query(
             r#"
             update jobs
-            set status = case when attempts >= max_attempts then 'dead' else 'failed' end,
+            -- The cast matters: a CASE of literals is text, which Postgres won't
+            -- assign to an enum column, and then no job would ever fail.
+            set status = (case when attempts >= max_attempts then 'dead' else 'failed' end)::job_status,
                 last_error = $2,
                 locked_until = null,
                 finished_at = case when attempts >= max_attempts then now() else null end,
@@ -246,6 +268,59 @@ impl Queue {
         .fetch_one(&self.pool)
         .await?;
         Ok(n)
+    }
+
+    /// Status of the most recent job for each of the given dedup keys. Keys that
+    /// never had a job are absent from the map. One query for a whole page of
+    /// tracks, so a listing never asks per row.
+    pub async fn latest_statuses(
+        &self,
+        kind: JobKind,
+        dedup_keys: &[String],
+    ) -> Result<HashMap<String, JobStatus>> {
+        let rows = sqlx::query_as::<_, (String, JobStatus)>(
+            r#"
+            select distinct on (dedup_key) dedup_key, status
+            from jobs
+            where kind = $1 and dedup_key = any($2)
+            order by dedup_key, id desc
+            "#,
+        )
+        .bind(kind)
+        .bind(dedup_keys)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// The jobs of `kind` a user asked for (by the payload's `user_id`), unfinished
+    /// ones first and then the most recently finished. Only the latest job per
+    /// dedup key: a retry replaces the attempt it repeats.
+    pub async fn recent_of_user(
+        &self,
+        kind: JobKind,
+        user_id: &str,
+        limit: i64,
+    ) -> Result<Vec<Job>> {
+        Ok(sqlx::query_as::<_, Job>(
+            r#"
+            select * from (
+                select distinct on (dedup_key)
+                       id, kind, dedup_key, payload, status, attempts, max_attempts,
+                       locked_until, last_error, created_at, finished_at, traceparent, result
+                from jobs
+                where kind = $1 and payload ->> 'user_id' = $2
+                order by dedup_key, id desc
+            ) latest
+            order by finished_at desc nulls first, id desc
+            limit $3
+            "#,
+        )
+        .bind(kind)
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Dedup keys of jobs already `succeeded` for a kind, restricted to those

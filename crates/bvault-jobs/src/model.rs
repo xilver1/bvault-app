@@ -37,6 +37,9 @@ impl JobKind {
 pub struct YtDlpIngestJob {
     pub url: String,
     pub user_id: String,
+    /// What the client called it, shown until the track itself exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// Lifecycle state. Postgres enum `job_status`.
@@ -70,11 +73,14 @@ pub struct Job {
     pub locked_until: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
     /// W3C `traceparent` of the request that enqueued this job, so the worker's
     /// span can join that trace rather than starting an orphan one. `None` for
     /// rows enqueued before tracing existed, or with tracing switched off —
     /// purely an observability link, never load-bearing.
     pub traceparent: Option<String>,
+    /// What a succeeded job produced, for the kinds that report it.
+    pub result: Option<Json<serde_json::Value>>,
 }
 
 impl Job {

@@ -48,6 +48,10 @@ impl IntoResponse for GatewayError {
             GatewayError::Meta(bvault_meta::Error::UsernameTaken) => {
                 (StatusCode::CONFLICT, "username already taken".to_string())
             }
+            GatewayError::Meta(bvault_meta::Error::PlaylistNameTaken) => (
+                StatusCode::CONFLICT,
+                "a playlist with that name already exists".to_string(),
+            ),
             // Don't leak internals to the client; log them instead.
             GatewayError::Meta(e) => {
                 error!(error = %e, "metadata error");

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, State};
 use axum::http::request::Parts;
@@ -13,7 +15,8 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use bvault_jobs::{AnalysisJob, Job, JobKind, JobStatus, YtDlpIngestJob};
-use bvault_meta::{Playlist, SearchResult};
+use bvault_meta::{Playlist, SearchResult, Track};
+use bvault_store::{ArtifactStore, RawStore};
 
 use crate::error::{ApiResult, GatewayError};
 use crate::state::AppState;
@@ -38,9 +41,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/playlists", get(list_playlists).post(create_playlist))
         .route(
             "/playlists/{id}",
-            get(get_playlist).delete(delete_playlist_endpoint),
+            get(get_playlist)
+                .patch(update_playlist)
+                .delete(delete_playlist_endpoint),
         )
         .route("/playlists/{id}/hashes", get(playlist_hashes))
+        .route("/playlists/{id}/tracks", get(playlist_tracks))
         .route(
             "/playlists/{id}/remove",
             post(remove_playlist_tracks_endpoint),
@@ -52,7 +58,7 @@ pub fn build_router(state: AppState) -> Router {
             post(ingest_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
         .route("/ingest/gdrive", post(ingest_gdrive))
-        .route("/ingest/ytdlp", post(ingest_ytdlp))
+        .route("/ingest/ytdlp", get(list_ytdlp).post(ingest_ytdlp))
         .route("/ingest/ytdlp/completed", get(completed_ytdlp))
         .route("/search", get(search_ytdlp))
         .route("/jobs/{id}", get(get_job))
@@ -284,13 +290,13 @@ fn default_limit() -> i64 {
     100
 }
 
-/// Enriched track row for the library listing: DB display metadata plus, when a
-/// track has been analyzed, duration/bpm/bitrate/size read from the artifact
-/// store's `analysis.json` (store presence = truth). `size_bytes` still resolves
-/// for un-analyzed tracks by stat-ing the raw file. Artist is intentionally
-/// dropped — for yt-dlp ingests it's the uploading channel, not the artist, and
-/// there is no reliable rule to recover it from the title.
-#[derive(Serialize)]
+/// Enriched track row for the library and playlist listings: DB display metadata
+/// plus, when a track has been analyzed, duration/bpm/bitrate/size read from the
+/// artifact store's `analysis.json` (store presence = truth). `size_bytes` still
+/// resolves for un-analyzed tracks by stat-ing the raw file. Artist is
+/// intentionally dropped — for yt-dlp ingests it's the uploading channel, not the
+/// artist, and there is no reliable rule to recover it from the title.
+#[derive(Clone, Serialize)]
 struct TrackView {
     hash: String,
     title: Option<String>,
@@ -299,6 +305,35 @@ struct TrackView {
     bpm: Option<f64>,
     bitrate: Option<u32>,
     size_bytes: Option<u64>,
+    /// Lowercase file extension, e.g. `mp3`.
+    format: Option<String>,
+    analysis_status: AnalysisStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AnalysisStatus {
+    Analyzed,
+    Pending,
+    Running,
+    Failed,
+}
+
+impl AnalysisStatus {
+    /// The artifact store decides "analyzed"; the queue only explains why a
+    /// track isn't. A job that is `failed` will be retried, so to the user it is
+    /// still pending — only `dead` is a failure. No job at all, or a succeeded
+    /// one whose artifacts are gone, means the analysis has yet to happen.
+    fn derive(has_artifacts: bool, latest_job: Option<JobStatus>) -> Self {
+        match latest_job {
+            _ if has_artifacts => Self::Analyzed,
+            Some(JobStatus::Running) => Self::Running,
+            Some(JobStatus::Dead) => Self::Failed,
+            Some(JobStatus::Pending | JobStatus::Failed | JobStatus::Succeeded) | None => {
+                Self::Pending
+            }
+        }
+    }
 }
 
 /// The few fields we read out of `analysis.json`. serde ignores the rest, so the
@@ -307,8 +342,25 @@ struct TrackView {
 struct AnalysisSummary {
     duration_secs: f64,
     bpm: f64,
-    bitrate: u32,
     file_size: u64,
+}
+
+impl AnalysisSummary {
+    /// Average kbps of the file. Not the analysis' own `bitrate`: that one is the
+    /// rate of the decoded PCM (1411 for any 44.1 kHz stereo mp3).
+    fn bitrate(&self, format: Option<&str>) -> Option<u32> {
+        if self.duration_secs <= 0.0 {
+            return None;
+        }
+        let kbps = (self.file_size as f64 * 8.0 / self.duration_secs / 1000.0).round() as u32;
+        // Embedded artwork counts as size, so a 320 mp3 can come out above what
+        // the format allows.
+        Some(if format == Some("mp3") {
+            kbps.min(320)
+        } else {
+            kbps
+        })
+    }
 }
 
 async fn list_tracks(
@@ -316,54 +368,75 @@ async fn list_tracks(
     State(st): State<AppState>,
     Query(p): Query<Pagination>,
 ) -> ApiResult<Json<Vec<TrackView>>> {
+    // Postgres rejects negative values, which would surface as a 500. There is
+    // no upper bound on purpose: the CLI asks for the whole library at once.
+    if p.limit < 1 || p.offset < 0 {
+        return Err(GatewayError::BadRequest(
+            "limit must be at least 1 and offset at least 0".into(),
+        ));
+    }
     let q = p.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let tracks = st.meta.list_tracks(user.id, p.limit, p.offset, q).await?;
+    Ok(Json(track_views(&st, tracks).await?))
+}
 
-    let mut out = Vec::with_capacity(tracks.len());
-    for t in tracks {
-        let artifacts = st.artifacts.clone();
-        let raw = st.raw.clone();
-        let hash = t.hash.clone();
-        let raw_loc = t.raw_location.clone();
+/// Enrich library rows with what the artifact store and the job queue know.
+/// Costs one query and one trip to the blocking pool however many tracks there are.
+async fn track_views(st: &AppState, tracks: Vec<Track>) -> ApiResult<Vec<TrackView>> {
+    let hashes: Vec<String> = tracks.iter().map(|t| t.hash.clone()).collect();
+    let jobs = st.queue.latest_statuses(JobKind::Analysis, &hashes).await?;
 
-        let (summary_opt, mut size_bytes) = tokio::task::spawn_blocking(move || {
-            let summary = artifacts
-                .get(&hash, "analysis.json")
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<AnalysisSummary>(&bytes).ok());
+    let artifacts = st.artifacts.clone();
+    let raw = st.raw.clone();
+    tokio::task::spawn_blocking(move || {
+        tracks
+            .into_iter()
+            .map(|t| {
+                let latest_job = jobs.get(&t.hash).copied();
+                track_view(&artifacts, &raw, t, latest_job)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| GatewayError::Internal(e.to_string()))
+}
 
-            let mut sz = None;
-            if summary.is_none() {
-                if let Ok(path) = raw.resolve(&raw_loc) {
-                    if let Ok(md) = std::fs::metadata(path) {
-                        sz = Some(md.len());
-                    }
-                }
-            }
-            (summary, sz)
-        })
-        .await
-        .map_err(|e| GatewayError::Internal(e.to_string()))?;
+/// Blocking: reads the artifact store and may stat the raw file.
+fn track_view(
+    artifacts: &ArtifactStore,
+    raw: &RawStore,
+    track: Track,
+    latest_job: Option<JobStatus>,
+) -> TrackView {
+    let analyzed = artifacts.exists(&track.hash);
+    let summary = analyzed
+        .then(|| artifacts.get(&track.hash, "analysis.json").ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<AnalysisSummary>(&bytes).ok());
+    let size_bytes = match &summary {
+        Some(s) => Some(s.file_size),
+        None => raw
+            .resolve(&track.raw_location)
+            .and_then(|path| Ok(std::fs::metadata(path)?.len()))
+            .ok(),
+    };
 
-        let (duration_secs, bpm, bitrate) = match summary_opt {
-            Some(s) => {
-                size_bytes = Some(s.file_size);
-                (Some(s.duration_secs), Some(s.bpm), Some(s.bitrate))
-            }
-            None => (None, None, None),
-        };
+    let format = std::path::Path::new(&track.raw_location)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
 
-        out.push(TrackView {
-            hash: t.hash,
-            title: t.title,
-            added_at: t.added_at,
-            duration_secs,
-            bpm,
-            bitrate,
-            size_bytes,
-        });
+    TrackView {
+        analysis_status: AnalysisStatus::derive(analyzed, latest_job),
+        hash: track.hash,
+        title: track.title,
+        added_at: track.added_at,
+        duration_secs: summary.as_ref().map(|s| s.duration_secs),
+        bpm: summary.as_ref().map(|s| s.bpm),
+        bitrate: summary.as_ref().and_then(|s| s.bitrate(format.as_deref())),
+        size_bytes,
+        format,
     }
-    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -474,6 +547,59 @@ async fn playlist_hashes(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<String>>> {
     Ok(Json(st.meta.playlist_hashes(user.id, id).await?))
+}
+
+/// Members with full metadata, so a client needn't fetch each track.
+async fn playlist_tracks(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Vec<TrackView>>> {
+    // Tells "empty" apart from "not yours", which the member query alone can't.
+    st.meta
+        .get_playlist(user.id, id)
+        .await?
+        .ok_or(GatewayError::NotFound)?;
+    let tracks = st.meta.playlist_tracks(user.id, id).await?;
+    Ok(Json(track_views(&st, tracks).await?))
+}
+
+#[derive(Deserialize)]
+struct PlaylistPatch {
+    name: Option<String>,
+    /// Outer `None`: field absent, leave it. `Some(None)`: explicit null, clear it.
+    #[serde(default, deserialize_with = "present")]
+    description: Option<Option<String>>,
+}
+
+/// Wraps whatever was sent in `Some`, so an explicit `null` differs from a
+/// missing field (which takes the `None` default instead).
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+async fn update_playlist(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PlaylistPatch>,
+) -> ApiResult<Json<Playlist>> {
+    let name = req.name.as_deref().map(str::trim);
+    if name == Some("") {
+        return Err(GatewayError::BadRequest("playlist name is required".into()));
+    }
+    if name.is_none() && req.description.is_none() {
+        return Err(GatewayError::BadRequest("nothing to update".into()));
+    }
+    let description = req.description.as_ref().map(Option::as_deref);
+    st.meta
+        .update_playlist(user.id, id, name, description)
+        .await?
+        .map(Json)
+        .ok_or(GatewayError::NotFound)
 }
 
 async fn delete_playlist_endpoint(
@@ -912,6 +1038,12 @@ async fn ingest_gdrive(
 #[derive(Deserialize)]
 struct YtDlpIngestRequest {
     url: String,
+    /// Shown in the download list until the track exists.
+    #[serde(default)]
+    title: Option<String>,
+    /// The user's playlists the track joins once downloaded.
+    #[serde(default)]
+    playlist_ids: Vec<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -940,22 +1072,133 @@ async fn ingest_ytdlp(
         GatewayError::BadRequest("yt-dlp ingestion service is not configured".into())
     })?;
 
+    for id in &req.playlist_ids {
+        st.meta
+            .get_playlist(user.id, *id)
+            .await?
+            .ok_or(GatewayError::NotFound)?;
+    }
+
     // Record the run so the CLI can poll it. dedup on (user, url) collapses a
     // repeat request while one is in flight into the same job (no double download).
     let dedup_key = format!("{}:{}", user.id, req.url);
     let payload = YtDlpIngestJob {
         url: req.url.clone(),
         user_id: user.id.to_string(),
+        title: req.title,
     };
     let job_id = st
         .queue
         .enqueue(JobKind::YtDlpIngest, &dedup_key, &payload, 1)
         .await?;
 
+    if !req.playlist_ids.is_empty() {
+        st.meta
+            .add_job_playlists(user.id, job_id, &req.playlist_ids)
+            .await?;
+        // The job may be an earlier request's, finished just before the line
+        // above: report_job then found no playlists, so it falls to us.
+        if let Some(hash) = st.queue.get(job_id).await?.as_ref().and_then(produced_hash) {
+            st.meta.file_job_track(user.id, job_id, hash).await?;
+        }
+    }
+
     Ok(Json(YtDlpIngestResponse {
         job_id,
         status: "accepted".into(),
     }))
+}
+
+#[derive(Deserialize)]
+struct DownloadsQuery {
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+
+/// One download, from request to analyzed track: a client following its downloads
+/// needs nothing else.
+#[derive(Serialize)]
+struct DownloadView {
+    job_id: i64,
+    url: String,
+    /// As named by whoever asked for it; `track` has the real one.
+    title: Option<String>,
+    status: JobStatus,
+    error: Option<String>,
+    /// The result. Null until it succeeds, and for downloads older than the
+    /// column that records it.
+    track: Option<TrackView>,
+    playlists: Vec<PlaylistRef>,
+    created_at: DateTime<Utc>,
+    finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+struct PlaylistRef {
+    id: Uuid,
+    name: String,
+}
+
+/// The user's yt-dlp downloads, whichever client asked for them.
+async fn list_ytdlp(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Query(query): Query<DownloadsQuery>,
+) -> ApiResult<Json<Vec<DownloadView>>> {
+    if query.limit < 1 {
+        return Err(GatewayError::BadRequest("limit must be positive".into()));
+    }
+    let jobs = st
+        .queue
+        .recent_of_user(JobKind::YtDlpIngest, &user.id.to_string(), query.limit)
+        .await?;
+
+    let ids: Vec<i64> = jobs.iter().map(|j| j.id).collect();
+    let mut playlists: HashMap<i64, Vec<PlaylistRef>> = HashMap::new();
+    for (job_id, id, name) in st.meta.job_playlists(user.id, &ids).await? {
+        playlists
+            .entry(job_id)
+            .or_default()
+            .push(PlaylistRef { id, name });
+    }
+
+    let hashes: Vec<String> = jobs
+        .iter()
+        .filter_map(|j| produced_hash(j).map(str::to_string))
+        .collect();
+    let tracks = st.meta.tracks_by_hash(user.id, &hashes).await?;
+    let tracks: HashMap<String, TrackView> = track_views(&st, tracks)
+        .await?
+        .into_iter()
+        .map(|t| (t.hash.clone(), t))
+        .collect();
+
+    let downloads = jobs
+        .into_iter()
+        .map(|job| {
+            let payload: YtDlpIngestJob = job
+                .payload_as()
+                .map_err(|e| GatewayError::Internal(format!("job {}: {e}", job.id)))?;
+            Ok(DownloadView {
+                job_id: job.id,
+                url: payload.url,
+                title: payload.title,
+                status: job.status,
+                // Two URLs may have led to the same audio, hence the clone.
+                track: produced_hash(&job).and_then(|h| tracks.get(h).cloned()),
+                playlists: playlists.remove(&job.id).unwrap_or_default(),
+                created_at: job.created_at,
+                finished_at: job.finished_at,
+                error: job.last_error,
+            })
+        })
+        .collect::<ApiResult<_>>()?;
+    Ok(Json(downloads))
+}
+
+/// Content hash of the track a succeeded yt-dlp job left in the library.
+fn produced_hash(job: &Job) -> Option<&str> {
+    job.result.as_ref()?.0.get("hash")?.as_str()
 }
 
 /// URLs this user has already ingested via yt-dlp (jobs in terminal `succeeded`
@@ -1005,6 +1248,9 @@ async fn get_job(
 struct JobReport {
     ok: bool,
     error: Option<String>,
+    /// What a successful job produced: `{"hash": "..."}`.
+    #[serde(default)]
+    result: Option<serde_json::Value>,
 }
 
 /// Internal callback from the yt-dlp service to flip a job terminal. Auth rides
@@ -1021,7 +1267,16 @@ async fn report_job(
         return Err(GatewayError::NotFound);
     }
     if r.ok {
-        st.queue.complete(id).await?;
+        match r.result {
+            Some(result) => {
+                // In this order: see the matching half in ingest_ytdlp.
+                st.queue.complete_with(id, &result).await?;
+                if let Some(hash) = result.get("hash").and_then(|h| h.as_str()) {
+                    st.meta.file_job_track(user.id, id, hash).await?;
+                }
+            }
+            None => st.queue.complete(id).await?,
+        }
     } else {
         st.queue
             .mark_dead(id, r.error.as_deref().unwrap_or("yt-dlp ingest failed"))

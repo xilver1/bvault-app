@@ -6,6 +6,8 @@ mod config;
 mod error;
 mod routes;
 mod state;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 

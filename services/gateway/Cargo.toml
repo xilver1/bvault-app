@@ -38,3 +38,11 @@ anyhow = { workspace = true }
 reqwest = { workspace = true }
 bytes = "1.5"
 hex = "0.4"
+
+[dev-dependencies]
+# Drives the router in-process: `oneshot` a request, no socket needed.
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+# `#[sqlx::test]` gives each test its own migrated database.
+sqlx = { version = "0.8", default-features = false, features = ["macros"] }

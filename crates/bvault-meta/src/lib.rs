@@ -26,6 +26,12 @@ pub enum Error {
     /// generic 500 on this expected, user-caused condition.
     #[error("username already taken")]
     UsernameTaken,
+
+    /// Renaming a playlist to a name another playlist of the same user has.
+    /// Names are how `POST /playlists` finds the playlist to extend, so two with
+    /// the same name would make that ambiguous.
+    #[error("playlist name already taken")]
+    PlaylistNameTaken,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

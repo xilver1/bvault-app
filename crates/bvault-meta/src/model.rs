@@ -38,6 +38,8 @@ pub struct Playlist {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub user_id: Option<Uuid>,
+    /// Members that are in the owner's library — what a listing would return.
+    pub track_count: i64,
 }
 
 /// A submission batch — the durable record of an "analyze these playlists"

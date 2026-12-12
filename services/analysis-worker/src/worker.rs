@@ -96,7 +96,7 @@ impl Worker {
                     // A malformed payload can never succeed; fail it (it dead-letters
                     // after max_attempts) rather than spin.
                     Span::current().record("otel.status_code", "ERROR");
-                    let _ = self.queue.fail(job_id, &format!("bad payload: {e}")).await;
+                    self.fail(job_id, &format!("bad payload: {e}")).await;
                     return;
                 }
             };
@@ -122,17 +122,25 @@ impl Worker {
                 Ok(Err(e)) => {
                     Span::current().record("otel.status_code", "ERROR");
                     error!(job = job_id, %hash, error = %e, "analysis failed");
-                    let _ = self.queue.fail(job_id, &e.to_string()).await;
+                    self.fail(job_id, &e.to_string()).await;
                 }
                 Err(join) => {
                     Span::current().record("otel.status_code", "ERROR");
                     error!(job = job_id, %hash, error = %join, "analysis task panicked");
-                    let _ = self.queue.fail(job_id, &format!("panicked: {join}")).await;
+                    self.fail(job_id, &format!("panicked: {join}")).await;
                 }
             }
         }
         .instrument(span)
         .await
+    }
+
+    /// Record a failure. If even that fails the lease runs out and the job is
+    /// served again, which looks like an endless retry — so leave a trace of it.
+    async fn fail(&self, job_id: i64, reason: &str) {
+        if let Err(e) = self.queue.fail(job_id, reason).await {
+            error!(job = job_id, error = %e, "could not record the job's failure");
+        }
     }
 
     /// The actual work — fully synchronous, runs on a blocking thread.
