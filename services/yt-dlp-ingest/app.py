@@ -182,6 +182,9 @@ GATEWAY_URL = os.getenv("GATEWAY_URL", "http://gateway.bvault-prod.svc.cluster.l
 INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "")
 POT_PROVIDER_URL = os.getenv("POT_PROVIDER_URL", "http://127.0.0.1:4416")
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "10"))
+# Attempts in total for a video YouTube says is unavailable. Each one tries another
+# mix of player clients, so a few are worth it; the full MAX_RETRIES takes minutes.
+UNAVAILABLE_ATTEMPTS = int(os.getenv("UNAVAILABLE_ATTEMPTS", "3"))
 BASE_BACKOFF_SECONDS = float(os.getenv("BASE_BACKOFF_SECONDS", "10.0"))
 
 async def claim_worker_loop():
@@ -225,16 +228,22 @@ async def claim_worker_loop():
             },
         ) as span:
             try:
+                unavailable = 0
                 for attempt in range(MAX_RETRIES + 1):
                     span.set_attribute("job.attempt", attempt + 1)
                     # The thread limiter ensures only 2 of these actually run concurrently
-                    success, permanent, err_str = await to_thread.run_sync(process_yt_dlp_once, url, user_id, job_id, GATEWAY_URL)
+                    success, permanent, err_str, track_hash = await to_thread.run_sync(process_yt_dlp_once, url, user_id, job_id, GATEWAY_URL)
 
                     if success:
-                        _report_job(job_id, user_id, GATEWAY_URL, ok=True)
+                        _report_job(job_id, user_id, GATEWAY_URL, ok=True, track_hash=track_hash)
                         return
 
+                    if "This video is unavailable" in err_str:
+                        unavailable += 1
+                        permanent = permanent or unavailable >= UNAVAILABLE_ATTEMPTS
+
                     if permanent:
+                        log.error("job %s gave up on attempt %d: %s", job_id, attempt + 1, err_str)
                         span.set_status(Status(StatusCode.ERROR, err_str))
                         _report_job(job_id, user_id, GATEWAY_URL, ok=False, error=err_str)
                         return
@@ -282,14 +291,16 @@ async def claim_worker_loop():
                 await asyncio.sleep(5)
 
 
-def _report_job(job_id: int, user_id: str, gateway_url: str, ok: bool, error: Optional[str] = None):
+def _report_job(job_id: int, user_id: str, gateway_url: str, ok: bool, error: Optional[str] = None, track_hash: Optional[str] = None):
     """Flip the job's terminal state on the gateway (which owns the DB)."""
     try:
         url = f"{gateway_url.rstrip('/')}/internal/jobs/{job_id}"
         headers = {"X-User-Id": user_id}
         if INTERNAL_API_KEY:
             headers["X-Internal-Key"] = INTERNAL_API_KEY
-        httpx.post(url, json={"ok": ok, "error": error}, headers=headers, timeout=30.0)
+        # The hash lets clients go from their download to the track it became.
+        result = {"hash": track_hash} if track_hash else None
+        httpx.post(url, json={"ok": ok, "error": error, "result": result}, headers=headers, timeout=30.0)
     except Exception:
         log.exception("failed to report job %s", job_id)
 
@@ -382,6 +393,7 @@ def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url:
                     if res.status_code >= 400:
                         log.error("upload rejected %s: %s", res.status_code, res.text)
                     res.raise_for_status()
+                    track_hash = res.json().get("hash")
                     log.info("ingested %r, gateway returned %s", title, res.status_code)
             finally:
                 if os.path.exists(mp3_filename):
@@ -397,7 +409,7 @@ def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url:
             except Exception as e:
                 log.warning("failed to update cookies: %s", e)
 
-        return (True, False, "")
+        return (True, False, "", track_hash)
 
     except Exception as e:
         err_str = str(e)
@@ -407,7 +419,7 @@ def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url:
             or "Sign in to confirm your age" in err_str
             or "Sign in to confirm you're not a bot" in err_str
         )
-        return (False, permanent, err_str)
+        return (False, permanent, err_str, None)
 
     finally:
         shutil.rmtree(job_tmp, ignore_errors=True)
