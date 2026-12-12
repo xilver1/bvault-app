@@ -1,5 +1,6 @@
 import os
 import logging
+import re
 import sys
 import tempfile
 import time
@@ -12,7 +13,7 @@ import httpx
 import shutil, uuid
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
-from anyio import to_thread
+from anyio import CapacityLimiter, to_thread
 
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -430,30 +431,158 @@ async def health():
     return {"status": "ok"}
 
 
-@app.get("/search")
-def search_yt_dlp(q: str, limit: int = 10, x_internal_key: Optional[str] = Header(None)):
+# Someone is waiting for these answers, so they don't queue behind the downloads,
+# which hold the default limiter's threads for minutes.
+_interactive = CapacityLimiter(4)
+
+
+async def _answer(x_internal_key: Optional[str], question, *args):
     if INTERNAL_API_KEY and x_internal_key != INTERNAL_API_KEY:
         raise HTTPException(status_code=401, detail="Invalid internal key")
+    return await to_thread.run_sync(question, *args, limiter=_interactive)
 
+
+@app.get("/search")
+async def search_yt_dlp(q: str, limit: int = 10, x_internal_key: Optional[str] = Header(None)):
+    return await _answer(x_internal_key, _search, q, limit)
+
+
+@app.get("/playlist")
+async def playlist(url: str, x_user_id: str = Header(), x_internal_key: Optional[str] = Header(None)):
+    return await _answer(x_internal_key, _playlist, url, x_user_id)
+
+
+@app.get("/my-playlists")
+async def my_playlists(x_user_id: str = Header(), x_internal_key: Optional[str] = Header(None)):
+    return await _answer(x_internal_key, _my_playlists, x_user_id)
+
+
+def _video(entry: dict) -> dict:
+    vid = entry.get("id")
+    url = entry.get("url") or entry.get("webpage_url")
+    if not url and vid:
+        url = f"https://www.youtube.com/watch?v={vid}"
+    return {
+        "title": entry.get("title") or "Unknown Title",
+        "url": url or "",
+        "duration_secs": int(entry.get("duration")) if entry.get("duration") is not None else None,
+        "uploader": entry.get("uploader") or "Unknown",
+        "thumbnail": entry.get("thumbnail"),
+        "video_id": vid or "",
+    }
+
+
+def _search(q: str, limit: int):
     ydl_opts = {"extract_flat": True, "quiet": True, "no_warnings": True, "logger": _YTDLP_LOGGER}
-    results = []
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         try:
             info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
-            for entry in info.get("entries", []):
-                vid = entry.get("id")
-                url = entry.get("url") or entry.get("webpage_url")
-                if not url and vid:
-                    url = f"https://www.youtube.com/watch?v={vid}"
-                results.append({
-                    "title": entry.get("title") or "Unknown Title",
-                    "url": url or "",
-                    "duration_secs": int(entry.get("duration")) if entry.get("duration") is not None else None,
-                    "uploader": entry.get("uploader") or "Unknown",
-                    "thumbnail": entry.get("thumbnail"),
-                    "video_id": vid or "",
-                })
+            return [_video(entry) for entry in info.get("entries", [])]
         except Exception:
             log.exception("search error")
             raise HTTPException(status_code=500, detail="Search failed")
-    return results
+
+
+MAX_PLAYLIST_VIDEOS = 1000
+# A mix ("RD...") is made up by YouTube as it is read, and never ends.
+MAX_MIX_VIDEOS = 100
+
+
+def _read_as_user(url: str, user_id: str, limit: int) -> dict:
+    """What a YouTube page lists, as the user sees it, without opening each item."""
+    headers = {"X-User-Id": user_id}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-Key"] = INTERNAL_API_KEY
+    cookies_url = f"{GATEWAY_URL.rstrip('/')}/auth/youtube/cookies"
+
+    with tempfile.TemporaryDirectory(prefix="ytdlp-read-") as tmp:
+        ydl_opts = {
+            "extract_flat": True,
+            "playlistend": limit,
+            "quiet": True,
+            "no_warnings": True,
+            "logger": _YTDLP_LOGGER,
+        }
+        cookies_txt = None
+        res = httpx.get(cookies_url, headers=headers, timeout=10.0)
+        if res.status_code == 200 and res.json().get("cookies_txt"):
+            cookies_txt = res.json()["cookies_txt"]
+            ydl_opts["cookiefile"] = os.path.join(tmp, "cookies.txt")
+            with open(ydl_opts["cookiefile"], "w") as f:
+                f.write(cookies_txt)
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.sanitize_info(ydl.extract_info(url, download=False))
+        except yt_dlp.utils.DownloadError as e:
+            log.warning("could not read %s: %s", url, e)
+            raise HTTPException(status_code=_read_failure(url, str(e)), detail="YouTube refused")
+
+        # YouTube may have rotated them; the old ones would then stop working.
+        if cookies_txt:
+            try:
+                with open(ydl_opts["cookiefile"]) as f:
+                    rotated = f.read()
+                if rotated != cookies_txt:
+                    httpx.post(cookies_url, json={"cookies_txt": rotated}, headers=headers, timeout=10.0)
+            except Exception as e:
+                log.warning("failed to update cookies: %s", e)
+    return info or {}
+
+
+def _read_failure(url: str, message: str) -> int:
+    """412: the user has to sign in. 404: there is nothing there for this user."""
+    text = message.lower()
+    # Watch later and liked videos: everyone has them, so "does not exist" is how
+    # YouTube says it doesn't know who is asking.
+    if url.endswith(("list=WL", "list=LL")):
+        return 412
+    if any(s in text for s in ("error 401", "sign in", "log in", "login", "logged in", "cookies", "authenticat")):
+        return 412
+    if any(s in text for s in ("does not exist", "unavailable", "private", "not available", "unviewable")):
+        return 404
+    return 502
+
+
+def _playlist(url: str, user_id: str) -> dict:
+    # Rebuilt from its id: yt-dlp would fetch any address it is given, and this
+    # service can reach the inside of the cluster.
+    found = re.search(r"[?&]list=([A-Za-z0-9_-]{2,80})", url)
+    if not found:
+        raise HTTPException(status_code=400, detail="Not a playlist link")
+    list_id = found[1]
+    clean = f"https://www.youtube.com/playlist?list={list_id}"
+    limit = MAX_PLAYLIST_VIDEOS
+    if list_id.startswith("RD"):
+        # Mixes have no page of their own, only a place next to a video.
+        video = re.search(r"(?:[?&]v=|youtu\.be/)([A-Za-z0-9_-]{11})", url)
+        seed = video[1] if video else list_id[-11:]
+        clean = f"https://www.youtube.com/watch?v={seed}&list={list_id}"
+        limit = MAX_MIX_VIDEOS
+    info = _read_as_user(clean, user_id, limit)
+    return {
+        "title": info.get("title") or "YouTube",
+        "url": clean,
+        # Deleted and private videos stay listed, with neither length nor sound.
+        "entries": [
+            _video(e) for e in info.get("entries") or []
+            if e and e.get("id") and e.get("title") not in ("[Private video]", "[Deleted video]")
+        ],
+    }
+
+
+def _my_playlists(user_id: str) -> list:
+    info = _read_as_user("https://www.youtube.com/feed/playlists", user_id, 200)
+    playlists = [
+        {
+            "title": e.get("title") or "YouTube",
+            "url": f"https://www.youtube.com/playlist?list={e['id']}",
+            "entry_count": e.get("playlist_count"),
+        }
+        for e in info.get("entries") or []
+        if e and e.get("id") and "list=" in (e.get("url") or "")
+    ]
+    if not playlists:
+        # Signed out, the page is there but empty; signed in, it always has at
+        # least the liked videos.
+        raise HTTPException(status_code=412, detail="Not signed in")
+    return playlists
