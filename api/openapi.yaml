@@ -1011,7 +1011,9 @@ paths:
       operationId: createExport
       summary: Build a rekordbox USB layout for a set of playlists
       description: |
-        Synchronous. Only analyzed tracks are included. The PDB is always rendered as a whole,
+        Answers once everything is rendered, at about 0.1 s per track: with a big library send
+        `background: true` and follow it with `GET /exports/{export_id}`, or the request will
+        time out. Only analyzed tracks are included. The PDB is always rendered as a whole,
         so the request must describe the **complete** content the USB should end up with.
 
         Two request forms:
@@ -1038,6 +1040,15 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CreateExportResponse" }
+        "202":
+          description: Being prepared (only with `background`).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [export_id]
+                properties:
+                  export_id: { type: string, format: uuid }
         "400":
           description: |
             No playlists selected, none of their tracks can be exported, a playlist without a
@@ -1083,6 +1094,22 @@ paths:
         "413": { $ref: "#/components/responses/TooLarge" }
 
   /exports/{export_id}:
+    get:
+      tags: [exports]
+      operationId: getExport
+      summary: How an export is going and, once ready, its content
+      description: |
+        `404` while following one means the server restarted: ask for it again.
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/ExportId" }]
+      responses:
+        "200":
+          description: Progress or result.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExportStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
     delete:
       tags: [exports]
       operationId: deleteExport
@@ -1658,6 +1685,29 @@ components:
           type: [string, "null"]
           default: bvault
           description: DJ profile name written to `djprofile.nxs`.
+        background:
+          type: boolean
+          default: false
+          description: Answer `202` right away and prepare it meanwhile.
+
+    ExportStatus:
+      oneOf:
+        - type: object
+          required: [state, done, total]
+          properties:
+            state: { const: building }
+            done: { type: integer, description: Tracks rendered so far. }
+            total: { type: integer }
+        - type: object
+          required: [state]
+          properties:
+            state: { const: failed }
+        - allOf:
+            - $ref: "#/components/schemas/CreateExportResponse"
+            - type: object
+              required: [state]
+              properties:
+                state: { const: ready }
 
     ExportPlaylist:
       type: object

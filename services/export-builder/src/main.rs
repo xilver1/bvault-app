@@ -2,6 +2,7 @@
 //! the stateless reconcile transfer. Builds are throwaway; the client (phone)
 //! drives the diff-and-pull loop.
 
+mod builds;
 mod config;
 mod error;
 mod routes;
@@ -47,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
         artifacts: ArtifactStore::new(&config.artifact_store_root),
         raw: RawStore::new(&config.raw_store_root),
         config: Arc::new(config),
+        builds: Default::default(),
     };
 
     // Sweep abandoned exports so staging doesn't grow without bound.

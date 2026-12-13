@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bvault_meta::Meta;
 use bvault_store::{ArtifactStore, RawStore};
 
+use crate::builds::Builds;
 use crate::config::Config;
 
 #[derive(Clone)]
@@ -16,4 +17,5 @@ pub struct AppState {
     /// Resolves + streams raw audio during transfer.
     pub raw: RawStore,
     pub config: Arc<Config>,
+    pub builds: Builds,
 }

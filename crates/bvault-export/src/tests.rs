@@ -74,7 +74,7 @@ impl Stores {
             profile_name: "test",
         };
         let staging = TempDir::new_in(self.dir.path()).unwrap().keep();
-        let manifest = build_export(&input, &self.artifacts, &self.raw, &staging).unwrap();
+        let manifest = build_export(&input, &self.artifacts, &self.raw, &staging, &|_| {}).unwrap();
         (staging, manifest)
     }
 }

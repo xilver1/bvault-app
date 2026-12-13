@@ -1,7 +1,8 @@
 //! HTTP surface for the stateless reconcile transfer.
 //!
 //! - `POST /exports` builds the export into staging and returns `{export_id,
-//!   manifest}`.
+//!   manifest}`, or only the id if asked to do it in the background.
+//! - `GET /exports/{id}` says how that is going and, once ready, returns the same.
 //! - `POST /exports/inspect` reads the database of a USB nobody has a record of.
 //! - `GET /exports/{id}/manifest` re-serves the manifest (the plan) — the client
 //!   fetches it on resume to re-diff against the USB.
@@ -24,7 +25,7 @@ use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio_util::io::ReaderStream;
@@ -35,6 +36,7 @@ use bvault_export::{
     assign_ids, build_export, read_pdb, ExportInput, ExportTrack, Manifest, PlaylistInput, Source,
 };
 
+use crate::builds::Progress;
 use crate::error::{ApiResult, ExportError};
 use crate::staging::{self, OWNER};
 use crate::state::AppState;
@@ -98,7 +100,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/exports/inspect", post(inspect))
         .route("/exports/{id}/manifest", get(get_manifest))
         .route("/exports/{id}/files/{*path}", get(serve_file))
-        .route("/exports/{id}", delete(delete_export))
+        .route("/exports/{id}", get(export_status).delete(delete_export))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         // Same server-span middleware as the gateway, so both services' traces
         // share one shape in Tempo. Outside the router, for matched-route names.
@@ -124,6 +126,9 @@ struct CreateExport {
     track_ids: HashMap<String, u32>,
     #[serde(default)]
     profile_name: Option<String>,
+    /// Answer right away and prepare it meanwhile, see [`export_status`].
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Deserialize)]
@@ -155,11 +160,22 @@ enum SkipReason {
     NotAnalyzed,
 }
 
+/// What `GET /exports/{id}` answers once it is ready. Kept on disk as it is
+/// sent, so it survives a restart.
+#[derive(Serialize)]
+struct Ready<'a> {
+    state: &'static str,
+    #[serde(flatten)]
+    export: &'a CreateExportResponse,
+}
+
+const STATUS: &str = "status.json";
+
 async fn create_export(
     user: AuthUser,
     State(st): State<AppState>,
     Json(req): Json<CreateExport>,
-) -> ApiResult<Json<CreateExportResponse>> {
+) -> ApiResult<Response> {
     let playlists = match (req.playlist_ids, req.playlists) {
         (Some(ids), None) => server_playlists(&st, &user, &ids).await?,
         (None, Some(explicit)) => explicit_playlists(explicit)?,
@@ -213,24 +229,66 @@ async fn create_export(
         })
         .collect();
 
-    let export_id = Uuid::new_v4();
-    let dir = st.config.staging_root.join(export_id.to_string());
-    let profile = req.profile_name.unwrap_or_else(|| "bvault".to_string());
-    let manifest = match build(&st, &dir, tracks, playlists, profile, &user).await {
-        Ok(manifest) => manifest,
-        Err(e) => {
-            // Nobody will ever ask for it; don't leave it for the sweeper.
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-            return Err(e);
-        }
-    };
-
-    Ok(Json(CreateExportResponse {
-        export_id,
-        manifest,
+    let job = Job {
+        id: Uuid::new_v4(),
+        owner: user.id,
+        tracks,
+        playlists,
+        profile: req.profile_name.unwrap_or_else(|| "bvault".to_string()),
         track_ids,
         skipped,
-    }))
+    };
+    if !req.background {
+        return Ok(Json(run(&st, job).await?).into_response());
+    }
+
+    let (id, owner) = (job.id, job.owner);
+    let (done, total) = (0, job.tracks.len());
+    st.builds.set(id, owner, Progress::Building { done, total });
+    tokio::spawn(async move {
+        match run(&st, job).await {
+            Ok(_) => st.builds.finish(id),
+            Err(e) => {
+                // Turned into a response only for it to be logged like the rest.
+                let _ = e.into_response();
+                st.builds.set(id, owner, Progress::Failed);
+            }
+        }
+    });
+    let body = Json(serde_json::json!({ "export_id": id }));
+    Ok((StatusCode::ACCEPTED, body).into_response())
+}
+
+/// An export ready to be built.
+struct Job {
+    id: Uuid,
+    owner: Uuid,
+    tracks: Vec<ExportTrack>,
+    playlists: Vec<PlaylistInput>,
+    profile: String,
+    track_ids: BTreeMap<String, u32>,
+    skipped: Vec<Skipped>,
+}
+
+async fn run(st: &AppState, job: Job) -> ApiResult<CreateExportResponse> {
+    let dir = st.config.staging_root.join(job.id.to_string());
+    let built = build(st, &dir, job).await;
+    if built.is_err() {
+        // Nobody will ever ask for it; don't leave it for the sweeper.
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+    built
+}
+
+async fn export_status(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Response> {
+    if let Some(progress) = st.builds.get(id, user.id) {
+        return Ok(Json(progress).into_response());
+    }
+    serve_record(&st, &user, id, STATUS).await
 }
 
 /// The caller's playlists with their current content. Ids that aren't theirs
@@ -278,15 +336,17 @@ fn explicit_playlists(explicit: Vec<ExplicitPlaylist>) -> ApiResult<Vec<Playlist
 }
 
 /// Render the export into `dir`, with the records the other routes need.
-async fn build(
-    st: &AppState,
-    dir: &std::path::Path,
-    tracks: Vec<ExportTrack>,
-    playlists: Vec<PlaylistInput>,
-    profile: String,
-    user: &AuthUser,
-) -> ApiResult<Manifest> {
+async fn build(st: &AppState, dir: &std::path::Path, job: Job) -> ApiResult<CreateExportResponse> {
     let tree = dir.join("tree");
+    let Job {
+        id,
+        owner,
+        tracks,
+        playlists,
+        profile,
+        track_ids,
+        skipped,
+    } = job;
 
     // build_export is CPU/FS-blocking (SQLCipher, file writes) → blocking thread.
     let build_state = st.clone();
@@ -297,7 +357,21 @@ async fn build(
                 playlists: &playlists,
                 profile_name: &profile,
             };
-            let manifest = build_export(&input, &build_state.artifacts, &build_state.raw, &tree)?;
+            let total = tracks.len();
+            let on_track = |done| {
+                // Only the ones somebody can ask about.
+                if build_state.builds.get(id, owner).is_some() {
+                    let progress = Progress::Building { done, total };
+                    build_state.builds.set(id, owner, progress);
+                }
+            };
+            let manifest = build_export(
+                &input,
+                &build_state.artifacts,
+                &build_state.raw,
+                &tree,
+                &on_track,
+            )?;
 
             // Server-side resolver: usb_path -> raw_location for audio entries, so
             // the client never learns internal store paths.
@@ -321,19 +395,31 @@ async fn build(
 
     // The owner marker goes last: it is what makes the export visible to the
     // routes below.
-    let json = serde_json::to_vec(&manifest).map_err(|e| ExportError::Internal(e.to_string()))?;
-    let sources =
-        serde_json::to_vec(&raw_sources).map_err(|e| ExportError::Internal(e.to_string()))?;
+    let export = CreateExportResponse {
+        export_id: id,
+        manifest,
+        track_ids,
+        skipped,
+    };
+    let status = Ready {
+        state: "ready",
+        export: &export,
+    };
     for (name, bytes) in [
-        ("manifest.json", json),
-        ("sources.json", sources),
-        (OWNER, user.id.to_string().into_bytes()),
+        (MANIFEST, json(&export.manifest)?),
+        ("sources.json", json(&raw_sources)?),
+        (STATUS, json(&status)?),
+        (OWNER, owner.to_string().into_bytes()),
     ] {
         tokio::fs::write(dir.join(name), bytes)
             .await
             .map_err(|e| ExportError::Internal(e.to_string()))?;
     }
-    Ok(manifest)
+    Ok(export)
+}
+
+fn json(value: &impl Serialize) -> ApiResult<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|e| ExportError::Internal(e.to_string()))
 }
 
 #[derive(Serialize)]
@@ -409,15 +495,22 @@ fn exported_hash(path: &str) -> Option<&str> {
     (hash.len() == 16 && hash.bytes().all(hex)).then_some(hash)
 }
 
+const MANIFEST: &str = "manifest.json";
+
 async fn get_manifest(
     user: AuthUser,
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Response> {
+    serve_record(&st, &user, id, MANIFEST).await
+}
+
+/// One of the JSON files kept along with an export, as it is.
+async fn serve_record(st: &AppState, user: &AuthUser, id: Uuid, name: &str) -> ApiResult<Response> {
     let dir = st.config.staging_root.join(id.to_string());
-    assert_owner(&dir, &user).await?;
+    assert_owner(&dir, user).await?;
     staging::touch(&dir);
-    let bytes = tokio::fs::read(dir.join("manifest.json"))
+    let bytes = tokio::fs::read(dir.join(name))
         .await
         .map_err(|_| ExportError::NotFound)?;
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())

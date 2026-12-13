@@ -26,11 +26,14 @@ use crate::{Error, Result};
 /// Entries come in the order they are safe to write: audio, then analyses, then
 /// the databases, with `export.pdb` last. A player reads the stick through that
 /// file, so until it lands the previous export still works.
+///
+/// `on_track` hears how many tracks are done: they are nearly all of the work.
 pub fn build_export(
     input: &ExportInput<'_>,
     artifacts: &ArtifactStore,
     raw: &RawStore,
     staging: &Path,
+    on_track: &dyn Fn(usize),
 ) -> Result<Manifest> {
     let mut audio: Vec<ManifestEntry> = Vec::new();
     let mut entries: Vec<ManifestEntry> = Vec::new();
@@ -73,6 +76,7 @@ pub fn build_export(
         analysis.beat_grid = Default::default();
         id_by_hash.insert(hash, track.id);
         analyses.push(analysis);
+        on_track(analyses.len());
     }
 
     // 2. Playlists in a stable (name-sorted) order; ids 1-based, shared verbatim

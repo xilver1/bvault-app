@@ -64,6 +64,7 @@ impl Server {
                 export_ttl: DAY,
                 session_ttl: DAY,
             }),
+            builds: Default::default(),
         };
         Self {
             app: build_router(state.clone()),
@@ -373,4 +374,79 @@ async fn exports_expire_by_disuse(pool: PgPool) {
         .map(|(id, _)| root.join(id).exists())
         .collect();
     assert_eq!(left, [true, true, false]);
+}
+
+#[sqlx::test(migrations = "../gateway/migrations")]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_big_export_is_prepared_while_the_client_asks(pool: PgPool) {
+    let server = Server::new(pool);
+    let (ana, eva) = (server.user("ana").await, server.user("eva").await);
+    server.track(&ana, A, true).await;
+    server.track(&ana, B, true).await;
+
+    let body = json!({
+        "playlists": [{"name": "One", "hashes": [A, B, C]}],
+        "track_ids": {A: 4},
+        "background": true,
+    });
+    let (status, accepted) = server.export(&ana, &body).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let path = format!("/exports/{}", accepted["export_id"].as_str().unwrap());
+    let ask = async |user| {
+        let (status, bytes) = server.send(user, "GET", &path, "").await;
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+
+    // Nothing has run yet: this test has a single thread, and it hasn't let go.
+    let (_, first) = ask(&ana).await;
+    assert_eq!(first["state"], "building");
+    assert_eq!(first["total"], 2);
+    assert_eq!(ask(&eva).await.0, StatusCode::NOT_FOUND);
+
+    let export = loop {
+        let (status, answer) = ask(&ana).await;
+        assert_eq!(status, StatusCode::OK);
+        if answer["state"] != "building" {
+            break answer;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(export["state"], "ready");
+    assert_eq!(export["export_id"], accepted["export_id"]);
+    assert_eq!(export["track_ids"], json!({A: 4, B: 5}));
+    assert_eq!(export["skipped"][0]["hash"], C);
+    assert_eq!(ask(&eva).await.0, StatusCode::NOT_FOUND);
+    let (status, _) = server.file(&ana, &export, PDB).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Nonsense is still refused on the spot.
+    let (status, _) = server
+        .export(&ana, &json!({"playlists": [], "background": true}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test(migrations = "../gateway/migrations")]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_failed_background_export_says_so(pool: PgPool) {
+    let server = Server::new(pool);
+    let ana = server.user("ana").await;
+    server.track(&ana, A, false).await;
+    let files: [(&str, &[u8]); 1] = [("analysis.json", b"broken")];
+    server.state.artifacts.put(A, 2, &files).unwrap();
+
+    let body = json!({"playlists": [{"name": "One", "hashes": [A]}], "background": true});
+    let (_, accepted) = server.export(&ana, &body).await;
+    let path = format!("/exports/{}", accepted["export_id"].as_str().unwrap());
+    loop {
+        let (_, bytes) = server.send(&ana, "GET", &path, "").await;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        if answer["state"] != "building" {
+            assert_eq!(answer, json!({"state": "failed"}));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let staged = std::fs::read_dir(&server.state.config.staging_root).unwrap();
+    assert_eq!(staged.count(), 0, "something was left behind");
 }
