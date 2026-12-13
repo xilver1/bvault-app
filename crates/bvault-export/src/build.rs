@@ -12,7 +12,7 @@ use std::path::Path;
 use bvault_core::{
     build_devlib_backup_json, build_export_library, devlib_backup_filename, generate_2ex_file,
     generate_anlz_path, generate_dat_file, generate_devsetting, generate_djprofile,
-    generate_ext_file, DeviceLibraryOptions, PdbBuilder, PlaylistSpec, TrackAnalysis,
+    generate_ext_file, BeatGrid, DeviceLibraryOptions, PdbBuilder, PlaylistSpec, TrackAnalysis,
 };
 use bvault_hash::Checksum;
 use bvault_store::{ArtifactStore, RawStore};
@@ -58,6 +58,12 @@ pub fn build_export(
             .and_then(|e| e.to_str())
             .unwrap_or("bin");
         let contents_usb = format!("Contents/{hash}.{ext}");
+        if let Some((bpm, downbeat_ms)) = track.marks.grid {
+            analysis.bpm = bpm;
+            analysis.beat_grid =
+                BeatGrid::through(bpm, downbeat_ms, analysis.duration_secs * 1000.0);
+        }
+        analysis.cue_points.clone_from(&track.marks.cues);
         analysis.id = track.id;
         analysis.file_path = format!("/{contents_usb}"); // leading slash: PDB/ANLZ path form
 
@@ -142,6 +148,7 @@ fn write_anlz(a: &TrackAnalysis, staging: &Path, entries: &mut Vec<ManifestEntry
         &a.beat_grid,
         &a.waveform,
         &a.file_path,
+        &a.cue_points,
         a.file_size,
         total_samples,
     )?;

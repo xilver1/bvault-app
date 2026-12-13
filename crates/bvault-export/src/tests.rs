@@ -6,13 +6,15 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use bvault_core::{
-    validate_pdb, BeatGrid, FileType, TrackAnalysis, Waveform, WaveformColorEntry, WaveformDetail,
+    validate_pdb, BeatGrid, CuePoint, FileType, TrackAnalysis, Waveform, WaveformColorEntry,
+    WaveformDetail,
 };
 use bvault_hash::Checksum;
 use bvault_store::{ArtifactStore, RawStore};
 
 use crate::{
-    assign_ids, build_export, read_pdb, ExportInput, ExportTrack, Manifest, PlaylistInput, Source,
+    assign_ids, build_export, read_pdb, ExportInput, ExportTrack, Manifest, Marks, PlaylistInput,
+    Source,
 };
 
 const PDB: &str = "PIONEER/rekordbox/export.pdb";
@@ -21,6 +23,8 @@ struct Stores {
     dir: TempDir,
     artifacts: ArtifactStore,
     raw: RawStore,
+    /// Of every track.
+    marks: Marks,
 }
 
 impl Stores {
@@ -42,6 +46,7 @@ impl Stores {
             dir,
             artifacts,
             raw,
+            marks: Marks::default(),
         }
     }
 
@@ -65,6 +70,10 @@ impl Stores {
             .map(|(hash, id)| ExportTrack {
                 id,
                 raw_location: self.raw.write(&hash, "mp3", &[0; 10]).unwrap(),
+                marks: Marks {
+                    grid: self.marks.grid,
+                    cues: self.marks.cues.clone(),
+                },
                 hash,
             })
             .collect();
@@ -202,6 +211,37 @@ fn adding_a_playlist_leaves_the_files_of_known_tracks_alone() {
     for (path, checksum) in before {
         assert_eq!(after[&path], checksum, "{path}");
     }
+}
+
+#[test]
+fn marks_change_the_databases_and_the_files_of_their_track() {
+    let mut stores = Stores::with("a");
+    let (plain, _) = stores.export(&HashMap::new(), &[("All", "a")]);
+    stores.marks = Marks {
+        grid: Some((128.07, 1000.0)),
+        cues: vec![CuePoint {
+            hot_cue: 1,
+            time_ms: 1000.0,
+            ..Default::default()
+        }],
+    };
+    let (marked, manifest) = stores.export(&HashMap::new(), &[("All", "a")]);
+
+    // Tempo, as the player's browser reads it: hundredths of a beat per minute.
+    let holds = |staging: &Path, tempo: u32| {
+        let bytes = pdb(staging);
+        bytes.windows(4).any(|w| w == tempo.to_le_bytes())
+    };
+    assert!(holds(&plain, 12800) && !holds(&plain, 12807));
+    assert!(holds(&marked, 12807));
+
+    let dat = anlz(&manifest).into_keys().find(|p| p.ends_with(".DAT"));
+    let bytes = std::fs::read(marked.join(dat.unwrap())).unwrap();
+    let at = |tag: &[u8]| bytes.windows(4).position(|w| w == tag).unwrap();
+    // The grid covers what is before the bar it was placed on: 1000 ms is the third beat.
+    let first_beat = &bytes[at(b"PQTZ") + 24..][..8];
+    assert_eq!(first_beat, [0, 3, 0x32, 0x07, 0, 0, 0, 63]);
+    assert_eq!(bytes[at(b"PCPT") + 15], 1);
 }
 
 #[test]

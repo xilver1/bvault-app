@@ -385,7 +385,7 @@ mod tests {
                     time_ms: 2000.0,
                     loop_ms: 0.0,
                     comment: Some("Drop".to_string()),
-                    color: Some(crate::track::HotCueColor::RED),
+                    color: crate::track::HotCueColor::from_code(0x2A),
                 },
                 CuePoint {
                     hot_cue: 0,

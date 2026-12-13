@@ -414,6 +414,88 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /tracks/{hash}/waveform/detail:
+    get:
+      tags: [tracks]
+      operationId: trackWaveformDetail
+      summary: The waveform as rekordbox draws it, to scroll along with the music
+      description: |
+        150 columns per second, two bytes each, big endian. From the highest bit: bass, mids
+        and highs against each other (3 bits each), loudness (5 bits, squared), 2 unused bits.
+      x-bvault-status: implemented
+      parameters:
+        - $ref: "#/components/parameters/TrackHash"
+      responses:
+        "200":
+          description: About 18 KB per minute of music.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such track, or it is not analyzed (yet).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /tracks/{hash}/marks:
+    get:
+      tags: [tracks]
+      operationId: trackMarks
+      summary: The user's hot cues and beat grid for a track
+      description: Times are rekordbox's, in milliseconds. Exports apply these marks.
+      x-bvault-status: implemented
+      parameters:
+        - $ref: "#/components/parameters/TrackHash"
+      responses:
+        "200":
+          description: Version 0 and no marks if the user never set any.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrackMarks" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such track.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    put:
+      tags: [tracks]
+      operationId: saveTrackMarks
+      summary: Replace them all
+      x-bvault-status: implemented
+      parameters:
+        - $ref: "#/components/parameters/TrackHash"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, cues]
+              properties:
+                version: { type: integer, description: The one these changes were made on. }
+                grid: { oneOf: [{ $ref: "#/components/schemas/BeatGridMark" }, { type: "null" }] }
+                cues: { type: array, items: { $ref: "#/components/schemas/HotCue" } }
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema: { type: object, required: [version], properties: { version: { type: integer } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such track.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Changed somewhere else since that version. Read them again.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   # ------------------------------------------------------------- playlists
   /playlists:
     get:
@@ -1531,6 +1613,33 @@ components:
         low: { type: array, items: { type: integer }, description: Bass. }
         mid: { type: array, items: { type: integer } }
         high: { type: array, items: { type: integer } }
+
+    BeatGridMark:
+      type: object
+      required: [bpm, downbeat_ms]
+      description: A constant tempo, in both directions from a downbeat.
+      properties:
+        bpm: { type: number, minimum: 20, maximum: 500 }
+        downbeat_ms: { type: number }
+
+    HotCue:
+      type: object
+      required: [slot, time_ms]
+      properties:
+        slot: { type: integer, minimum: 1, maximum: 8, description: Hot cues A to H. }
+        time_ms: { type: number, minimum: 0 }
+        color: { type: integer, default: 0, description: One of rekordbox's 16 colour codes, or 0 for none. }
+        name: { type: string, maxLength: 64, default: "" }
+
+    TrackMarks:
+      type: object
+      required: [version, cues, player_lag_ms]
+      properties:
+        version: { type: integer }
+        grid: { oneOf: [{ $ref: "#/components/schemas/BeatGridMark" }, { type: "null" }], description: Null for the analysis' own. }
+        cues: { type: array, items: { $ref: "#/components/schemas/HotCue" } }
+        analyzed: { oneOf: [{ $ref: "#/components/schemas/BeatGridMark" }, { type: "null" }], description: The analysis' own grid. }
+        player_lag_ms: { type: number, description: To add to an Android player's position for these times. }
 
     YoutubeCookies:
       type: object

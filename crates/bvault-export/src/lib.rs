@@ -20,9 +20,11 @@ mod manifest;
 mod tests;
 
 pub use build::build_export;
-pub use bvault_core::{read_pdb, PdbContent};
+pub use bvault_core::{read_pdb, CuePoint, HotCueColor, PdbContent};
 pub use ids::assign_ids;
-pub use manifest::{ExportInput, ExportTrack, Manifest, ManifestEntry, PlaylistInput, Source};
+pub use manifest::{
+    ExportInput, ExportTrack, Manifest, ManifestEntry, Marks, PlaylistInput, Source,
+};
 
 use thiserror::Error;
 

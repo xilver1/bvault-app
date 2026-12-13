@@ -1114,7 +1114,7 @@ impl PdbBuilder {
         row.extend_from_slice(&analysis.track_number.unwrap_or(0).to_le_bytes());
 
         // 0x34-0x37: tempo (BPM × 100)
-        let tempo = (analysis.bpm * 100.0) as u32;
+        let tempo = (analysis.bpm * 100.0).round() as u32;
         row.extend_from_slice(&tempo.to_le_bytes());
 
         // 0x38-0x3B: genre_id

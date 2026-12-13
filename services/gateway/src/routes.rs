@@ -16,7 +16,7 @@ use bvault_store::{ArtifactStore, RawStore};
 
 use crate::error::{ApiResult, GatewayError};
 use crate::state::AppState;
-use crate::{audio, sessions, soulseek, youtube};
+use crate::{audio, marks, sessions, soulseek, youtube};
 
 /// Audio uploads are large (lossless DJ files, not just mp3), so the upload
 /// route opts out of axum's 2 MiB default. Other routes keep the small default.
@@ -43,6 +43,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tracks/lookup", post(lookup_tracks))
         .route("/tracks/{hash}/raw", get(audio::raw))
         .route("/tracks/{hash}/waveform", get(audio::waveform))
+        .route("/tracks/{hash}/waveform/detail", get(audio::detail))
+        .route("/tracks/{hash}/marks", get(marks::get).put(marks::put))
         .route("/playlists", get(list_playlists).post(create_playlist))
         .route(
             "/playlists/{id}",
@@ -430,7 +432,7 @@ async fn list_tracks(
     }
     let q = p.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let tracks = st.meta.list_tracks(user.id, p.limit, p.offset, q).await?;
-    Ok(Json(track_views(&st, tracks).await?))
+    Ok(Json(track_views(&st, user.id, tracks).await?))
 }
 
 #[derive(Deserialize)]
@@ -453,7 +455,7 @@ async fn lookup_tracks(
         )));
     }
     let tracks = st.meta.tracks_by_hash(user.id, &req.hashes).await?;
-    Ok(Json(track_views(&st, tracks).await?))
+    Ok(Json(track_views(&st, user.id, tracks).await?))
 }
 
 /// Queue the analysis of a track, unless it has one from the analyzer in use. True if
@@ -484,10 +486,15 @@ pub async fn request_analysis(
 }
 
 /// Enrich library rows with what the artifact store and the job queue know.
-/// Costs one query and one trip to the blocking pool however many tracks there are.
-async fn track_views(st: &AppState, tracks: Vec<Track>) -> ApiResult<Vec<TrackView>> {
+/// Costs two queries and one trip to the blocking pool however many tracks there are.
+async fn track_views(
+    st: &AppState,
+    user_id: Uuid,
+    tracks: Vec<Track>,
+) -> ApiResult<Vec<TrackView>> {
     let hashes: Vec<String> = tracks.iter().map(|t| t.hash.clone()).collect();
     let jobs = st.queue.latest_statuses(JobKind::Analysis, &hashes).await?;
+    let marked = st.meta.marks_by_hash(user_id, &hashes).await?;
 
     let artifacts = st.artifacts.clone();
     let raw = st.raw.clone();
@@ -496,7 +503,10 @@ async fn track_views(st: &AppState, tracks: Vec<Track>) -> ApiResult<Vec<TrackVi
             .into_iter()
             .map(|t| {
                 let latest_job = jobs.get(&t.hash).copied();
-                track_view(&artifacts, &raw, t, latest_job)
+                let corrected = marked.get(&t.hash).and_then(|m| m.grid).map(|g| g.bpm);
+                let mut view = track_view(&artifacts, &raw, t, latest_job);
+                view.bpm = corrected.or(view.bpm);
+                view
             })
             .collect()
     })
@@ -636,7 +646,7 @@ async fn playlist_tracks(
         .await?
         .ok_or(GatewayError::NotFound)?;
     let tracks = st.meta.playlist_tracks(user.id, id).await?;
-    Ok(Json(track_views(&st, tracks).await?))
+    Ok(Json(track_views(&st, user.id, tracks).await?))
 }
 
 #[derive(Deserialize)]
@@ -1203,7 +1213,7 @@ async fn downloads(
         .filter_map(|j| produced_hash(j).map(str::to_string))
         .collect();
     let tracks = st.meta.tracks_by_hash(user.id, &hashes).await?;
-    let tracks: HashMap<String, TrackView> = track_views(st, tracks)
+    let tracks: HashMap<String, TrackView> = track_views(st, user.id, tracks)
         .await?
         .into_iter()
         .map(|t| (t.hash.clone(), t))

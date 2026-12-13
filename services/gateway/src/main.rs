@@ -5,6 +5,7 @@
 mod audio;
 mod config;
 mod error;
+mod marks;
 mod routes;
 mod sessions;
 mod soulseek;

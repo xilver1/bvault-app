@@ -6,13 +6,15 @@
 //! out already-analyzed tracks — that filter is `ArtifactStore::exists`, applied
 //! by the gateway, because analyzed-ness is a fact about the store, not the DB.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPool;
+use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::model::{Batch, DeviceSession, Playlist, Session, Track};
+use crate::model::{Batch, DeviceSession, Marks, Playlist, Session, Track};
 use crate::{Error, Result};
 
 /// However much it is used, a session ends this long after login, so a stolen token
@@ -614,6 +616,65 @@ impl Meta {
         .bind(user_id)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    /// A track's marks and their version; zero while there are none.
+    pub async fn marks(&self, user_id: Uuid, hash: &str) -> Result<(i32, Marks)> {
+        let row: Option<(i32, Json<Marks>)> = sqlx::query_as(
+            "select version, marks from track_marks where user_id = $1 and hash = $2",
+        )
+        .bind(user_id)
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map_or_else(Default::default, |(version, Json(marks))| (version, marks)))
+    }
+
+    /// Those of many tracks, by hash. Tracks without any are left out.
+    pub async fn marks_by_hash(
+        &self,
+        user_id: Uuid,
+        hashes: &[String],
+    ) -> Result<HashMap<String, Marks>> {
+        let rows: Vec<(String, Json<Marks>)> = sqlx::query_as(
+            "select hash, marks from track_marks where user_id = $1 and hash = any($2)",
+        )
+        .bind(user_id)
+        .bind(hashes)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(h, Json(marks))| (h, marks))
+            .collect())
+    }
+
+    /// Replace a track's marks, if they are still at the version the change was made
+    /// on. Returns the new version, or None if someone else got there first.
+    pub async fn set_marks(
+        &self,
+        user_id: Uuid,
+        hash: &str,
+        version: i32,
+        marks: &Marks,
+    ) -> Result<Option<i32>> {
+        let row: Option<(i32,)> = sqlx::query_as(
+            r#"
+            insert into track_marks as m (user_id, hash, version, marks)
+            values ($1, $2, $3 + 1, $4)
+            on conflict (user_id, hash) do update
+                set version = m.version + 1, marks = excluded.marks
+                where m.version = $3
+            returning version
+            "#,
+        )
+        .bind(user_id)
+        .bind(hash)
+        .bind(version)
+        .bind(Json(marks))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(version,)| version))
     }
 
     pub async fn resolve_hashes(

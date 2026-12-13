@@ -13,6 +13,8 @@ pub enum GatewayError {
     /// Missing/invalid credentials or session — always a generic 401 to the
     /// client (no distinction between "no such user" and "wrong password").
     Unauthorized,
+    /// The change was made on a version that is no longer the last one.
+    Outdated,
     /// YouTube has to recognise the user for this, and it doesn't.
     YoutubeSignIn,
     /// This server does without it: the named service is not deployed.
@@ -41,6 +43,10 @@ impl IntoResponse for GatewayError {
             GatewayError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             GatewayError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             GatewayError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),
+            GatewayError::Outdated => (
+                StatusCode::CONFLICT,
+                "changed meanwhile somewhere else".to_string(),
+            ),
             GatewayError::YoutubeSignIn => (
                 StatusCode::PRECONDITION_FAILED,
                 "YouTube needs the user to sign in again".to_string(),

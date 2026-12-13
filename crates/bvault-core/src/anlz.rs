@@ -11,8 +11,7 @@
 
 use crate::error::Result;
 use crate::track::{
-    BeatGrid, CuePoint, CueType, HotCueColor, Waveform, WaveformColorPreview, WaveformDetail,
-    WaveformPreview,
+    BeatGrid, CuePoint, Waveform, WaveformColorPreview, WaveformDetail, WaveformPreview,
 };
 
 /// Section tags (4 bytes each)
@@ -78,6 +77,7 @@ pub fn generate_dat_file(
     beat_grid: &BeatGrid,
     waveform: &Waveform,
     file_path: &str,
+    cue_points: &[CuePoint],
     audio_file_size: u64,
     total_samples: u64,
 ) -> Result<Vec<u8>> {
@@ -91,8 +91,9 @@ pub fn generate_dat_file(
     let pqtz_section = generate_pqtz_section(beat_grid);
     let pwav_section = generate_pwav_section(&waveform.preview);
     let pwv2_section = generate_pwv2_section(&waveform.preview);
-    let pcob_hot = generate_pcob_empty(1);
-    let pcob_mem = generate_pcob_empty(0);
+    // Hot cues A to C, the ones the older players have buttons for; the rest are in the .EXT.
+    let pcob_hot = generate_pcob_section(CueList::Hot, &hot_cues(cue_points, 1, 3));
+    let pcob_mem = generate_pcob_section(CueList::Memory, &memory_cues(cue_points));
 
     // Calculate total file size
     let sections_size = ppth_section.len()
@@ -389,31 +390,110 @@ fn generate_pwvc_section() -> Vec<u8> {
     buffer
 }
 
-/// Generate an EMPTY PCOB tag (24 bytes) exactly as rekordbox does.
-/// Golden: len_header=24, len_tag=24, type, unk=0, len_cues=0, memory_count=0xffffffff.
-/// rekordbox always writes two of these (type 1 then type 0), even with no cues.
-fn generate_pcob_empty(cue_type: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(24);
-    b.extend_from_slice(PCOB_TAG);
-    b.extend_from_slice(&24u32.to_be_bytes());
-    b.extend_from_slice(&24u32.to_be_bytes());
-    b.extend_from_slice(&cue_type.to_be_bytes());
-    b.extend_from_slice(&0u16.to_be_bytes()); // unknown
-    b.extend_from_slice(&0u16.to_be_bytes()); // len_cues
-    b.extend_from_slice(&0xffff_ffffu32.to_be_bytes()); // memory_count
-    b
+/// Which cues a list holds. rekordbox always writes one of each, even empty.
+#[derive(Clone, Copy)]
+enum CueList {
+    Memory = 0,
+    Hot = 1,
 }
 
-/// Generate an EMPTY PCO2 tag (20 bytes). Golden: len_header=20, len_tag=20.
-fn generate_pco2_empty(cue_type: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(20);
-    b.extend_from_slice(PCO2_TAG);
-    b.extend_from_slice(&20u32.to_be_bytes());
-    b.extend_from_slice(&20u32.to_be_bytes());
-    b.extend_from_slice(&cue_type.to_be_bytes());
-    b.extend_from_slice(&0u16.to_be_bytes()); // len_cues
-    b.extend_from_slice(&0u16.to_be_bytes()); // unknown
-    b
+/// The hot cues of slots `from..=to` (1 is A), in order.
+fn hot_cues(cues: &[CuePoint], from: u8, to: u8) -> Vec<&CuePoint> {
+    let mut hot: Vec<_> = cues
+        .iter()
+        .filter(|c| (from..=to).contains(&c.hot_cue))
+        .collect();
+    hot.sort_by_key(|c| c.hot_cue);
+    hot
+}
+
+fn memory_cues(cues: &[CuePoint]) -> Vec<&CuePoint> {
+    let mut memory: Vec<_> = cues.iter().filter(|c| c.hot_cue == 0).collect();
+    memory.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
+    memory
+}
+
+/// What both kinds of entry share: the type (1 a point, 2 a loop) with a constant that
+/// always follows it, where it is and where its loop ends.
+fn write_cue_times(buffer: &mut Vec<u8>, cue: &CuePoint) {
+    let is_loop = cue.loop_ms > 0.0;
+    buffer.extend_from_slice(&[if is_loop { 2 } else { 1 }, 0]);
+    buffer.extend_from_slice(&1000u16.to_be_bytes());
+    buffer.extend_from_slice(&(cue.time_ms.round() as u32).to_be_bytes());
+    let end = if is_loop {
+        (cue.time_ms + cue.loop_ms).round() as u32
+    } else {
+        u32::MAX
+    };
+    buffer.extend_from_slice(&end.to_be_bytes());
+}
+
+/// PCOB: cues without name or colour, which is all the older players know.
+fn generate_pcob_section(list: CueList, cues: &[&CuePoint]) -> Vec<u8> {
+    const ENTRY: usize = 56;
+    let mut buffer = Vec::with_capacity(24 + cues.len() * ENTRY);
+    buffer.extend_from_slice(PCOB_TAG);
+    buffer.extend_from_slice(&24u32.to_be_bytes()); // len_header
+    buffer.extend_from_slice(&((24 + cues.len() * ENTRY) as u32).to_be_bytes());
+    buffer.extend_from_slice(&(list as u32).to_be_bytes());
+    buffer.extend_from_slice(&0u16.to_be_bytes());
+    buffer.extend_from_slice(&(cues.len() as u16).to_be_bytes());
+    buffer.extend_from_slice(&u32::MAX.to_be_bytes());
+    for cue in cues {
+        buffer.extend_from_slice(b"PCPT");
+        buffer.extend_from_slice(&28u32.to_be_bytes()); // len_header
+        buffer.extend_from_slice(&(ENTRY as u32).to_be_bytes());
+        buffer.extend_from_slice(&u32::from(cue.hot_cue).to_be_bytes());
+        buffer.extend_from_slice(&0u32.to_be_bytes());
+        buffer.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        buffer.extend_from_slice(&u32::MAX.to_be_bytes()); // no cue before, none after
+        write_cue_times(&mut buffer, cue);
+        // Where it is inside an MP3 of variable bit rate. rekordbox leaves it out of
+        // all the others, and players find the place by its time.
+        buffer.extend_from_slice(&[0; 16]);
+    }
+    buffer
+}
+
+/// PCO2: the same cues with their names and colours.
+fn generate_pco2_section(list: CueList, cues: &[&CuePoint]) -> Vec<u8> {
+    let entries: Vec<u8> = cues.iter().flat_map(|cue| pco2_entry(cue)).collect();
+    let mut buffer = Vec::with_capacity(20 + entries.len());
+    buffer.extend_from_slice(PCO2_TAG);
+    buffer.extend_from_slice(&20u32.to_be_bytes()); // len_header
+    buffer.extend_from_slice(&((20 + entries.len()) as u32).to_be_bytes());
+    buffer.extend_from_slice(&(list as u32).to_be_bytes());
+    buffer.extend_from_slice(&(cues.len() as u16).to_be_bytes());
+    buffer.extend_from_slice(&0u16.to_be_bytes());
+    buffer.extend_from_slice(&entries);
+    buffer
+}
+
+fn pco2_entry(cue: &CuePoint) -> Vec<u8> {
+    let name: Vec<u8> = match cue.comment.as_deref() {
+        // UTF-16 ending in a NUL that counts, or nothing at all.
+        Some(name) if !name.is_empty() => name
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_be_bytes)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let color = cue.color.unwrap_or_default();
+    let length = 88 + name.len();
+    let mut buffer = Vec::with_capacity(length);
+    buffer.extend_from_slice(b"PCP2");
+    buffer.extend_from_slice(&16u32.to_be_bytes()); // len_header
+    buffer.extend_from_slice(&(length as u32).to_be_bytes());
+    buffer.extend_from_slice(&u32::from(cue.hot_cue).to_be_bytes());
+    write_cue_times(&mut buffer, cue);
+    buffer.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    buffer.extend_from_slice(&[0; 8]); // ends in the loop's length in beats
+    buffer.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    buffer.extend_from_slice(&name);
+    buffer.extend_from_slice(&[color.palette_index, color.red, color.green, color.blue]);
+    buffer.resize(length, 0);
+    buffer
 }
 
 /// Generate PWV4 (color preview waveform) section
@@ -455,204 +535,6 @@ fn generate_pwv4_section(color_preview: &WaveformColorPreview) -> Vec<u8> {
     buffer
 }
 
-/// Generate PCO2 (extended cue points with colors) section
-/// Used by CDJ-2000NXS2 and later for hot cue colors
-fn generate_pco2_section(cue_points: &[CuePoint]) -> Vec<u8> {
-    if cue_points.is_empty() {
-        return Vec::new();
-    }
-
-    let mut buffer = Vec::new();
-
-    // Separate memory cues and hot cues
-    let hot_cues: Vec<_> = cue_points.iter().filter(|c| c.hot_cue > 0).collect();
-    let memory_cues: Vec<_> = cue_points.iter().filter(|c| c.hot_cue == 0).collect();
-
-    // Generate hot cue entries
-    if !hot_cues.is_empty() {
-        let section = generate_pco2_entries(&hot_cues, true);
-        buffer.extend_from_slice(&section);
-    }
-
-    // Generate memory cue entries
-    if !memory_cues.is_empty() {
-        let section = generate_pco2_entries(&memory_cues, false);
-        buffer.extend_from_slice(&section);
-    }
-
-    buffer
-}
-
-/// Generate PCO2 entries for a specific cue type
-fn generate_pco2_entries(cues: &[&CuePoint], is_hot_cue: bool) -> Vec<u8> {
-    let mut buffer = Vec::new();
-
-    // PCO2 section header
-    buffer.extend_from_slice(PCO2_TAG);
-
-    // Calculate entry sizes
-    // Each extended entry is at least 56 bytes for hot cues (with color)
-    let base_entry_size = if is_hot_cue { 56usize } else { 40usize };
-    let entries_size: usize = cues
-        .iter()
-        .map(|cue| {
-            let comment_len = cue.comment.as_ref().map(|c| c.len() + 4).unwrap_or(0);
-            base_entry_size + comment_len
-        })
-        .sum();
-
-    // Header: 4 (tag) + 4 (header_len) + 4 (section_len) + 4 (type) + 2 (unknown) + 2 (count) = 20 bytes
-    let header_len = 20u32 - 4;
-    let section_len = 20 + entries_size;
-
-    buffer.extend_from_slice(&header_len.to_be_bytes());
-    buffer.extend_from_slice(&(section_len as u32).to_be_bytes());
-
-    // Type: 0 = memory cues, 1 = hot cues
-    buffer.extend_from_slice(&(if is_hot_cue { 1u32 } else { 0u32 }).to_be_bytes());
-
-    // Unknown (2 bytes) + count (2 bytes)
-    buffer.extend_from_slice(&0u16.to_be_bytes());
-    buffer.extend_from_slice(&(cues.len() as u16).to_be_bytes());
-
-    // Write cue entries
-    for cue in cues {
-        // Entry tag "PCP2"
-        buffer.extend_from_slice(b"PCP2");
-
-        // Calculate entry length
-        let comment_len = cue.comment.as_ref().map(|c| c.len() + 4).unwrap_or(0);
-        let entry_len = if is_hot_cue {
-            56 + comment_len
-        } else {
-            40 + comment_len
-        };
-        buffer.extend_from_slice(&((entry_len - 4) as u32).to_be_bytes());
-
-        // Hot cue number (0 for memory, 1-8 for hot cue A-H)
-        buffer.extend_from_slice(&(cue.hot_cue as u32).to_be_bytes());
-
-        // Type: 1=cue, 2=loop, 3=fade-in, etc.
-        let cue_type_byte: u32 = match cue.cue_type {
-            CueType::Cue => 1,
-            CueType::Loop => 2,
-            CueType::FadeIn => 3,
-            CueType::FadeOut => 4,
-            CueType::Load => 5,
-        };
-        buffer.extend_from_slice(&cue_type_byte.to_be_bytes());
-
-        // Time position in milliseconds
-        buffer.extend_from_slice(&(cue.time_ms as u32).to_be_bytes());
-
-        // Loop end time (0xFFFFFFFF if not a loop)
-        if cue.loop_ms > 0.0 {
-            buffer.extend_from_slice(&((cue.time_ms + cue.loop_ms) as u32).to_be_bytes());
-        } else {
-            buffer.extend_from_slice(&0xFFFFFFFFu32.to_be_bytes());
-        }
-
-        // Color ID for memory cues (4 bytes) - default to 0
-        buffer.extend_from_slice(&0u32.to_be_bytes());
-
-        // Unknown bytes (8 bytes padding)
-        buffer.extend_from_slice(&[0u8; 8]);
-
-        // Comment (if present)
-        if let Some(ref comment) = cue.comment {
-            // Comment length including null terminator
-            buffer.extend_from_slice(&((comment.len() + 1) as u32).to_be_bytes());
-            buffer.extend_from_slice(comment.as_bytes());
-            buffer.push(0); // Null terminator
-        }
-
-        // Hot cue color data (for hot cues only)
-        if is_hot_cue {
-            let color = cue
-                .color
-                .unwrap_or_else(|| HotCueColor::default_for_slot(cue.hot_cue));
-
-            // Color palette index (1 byte)
-            buffer.push(color.palette_index);
-
-            // RGB values (3 bytes)
-            buffer.push(color.red);
-            buffer.push(color.green);
-            buffer.push(color.blue);
-
-            // Padding to align
-            buffer.extend_from_slice(&[0u8; 4]);
-        }
-    }
-
-    buffer
-}
-
-/// Generate PCOB (cue/loop points) section
-fn generate_pcob_section(cue_points: &[CuePoint]) -> Vec<u8> {
-    let mut buffer = Vec::new();
-
-    // Tag
-    buffer.extend_from_slice(PCOB_TAG);
-
-    // PCOB header (24 bytes, per golden):
-    //   tag(4) len_header(4) len_tag(4) type(4) unknown(2) len_cues(2) memory_count(4)
-    let header_len = 24u32;
-
-    // Each cue entry is 24 bytes (for memory cues) or 36 bytes (for hot cues with extended data)
-    // We'll use the simpler 24-byte format for maximum compatibility
-    let entry_size = 24usize;
-    let entries_size = cue_points.len() * entry_size;
-    let section_len = 24 + entries_size;
-
-    buffer.extend_from_slice(&header_len.to_be_bytes());
-    buffer.extend_from_slice(&(section_len as u32).to_be_bytes());
-
-    // Cue list type (0 = memory cues, 1 = hot cues)
-    buffer.extend_from_slice(&1u32.to_be_bytes());
-
-    // Unknown (2 bytes) + entry count (2 bytes)
-    buffer.extend_from_slice(&0u16.to_be_bytes());
-    buffer.extend_from_slice(&(cue_points.len() as u16).to_be_bytes());
-
-    // memory_count
-    buffer.extend_from_slice(&0xffff_ffffu32.to_be_bytes());
-
-    // Write cue entries
-    for cue in cue_points {
-        // Entry header (4 bytes): "PCP1" for cue entry or similar marker
-        buffer.extend_from_slice(b"PCP\x01");
-
-        // Header length after tag (4 bytes)
-        buffer.extend_from_slice(&(entry_size as u32 - 4).to_be_bytes());
-
-        // Hot cue number (4 bytes) - 0 for memory cues, 1-8 for hot cues
-        buffer.extend_from_slice(&(cue.hot_cue as u32).to_be_bytes());
-
-        // Status/type (4 bytes)
-        let status: u32 = match cue.cue_type {
-            CueType::Cue => 0,
-            CueType::FadeIn => 1,
-            CueType::FadeOut => 2,
-            CueType::Load => 3,
-            CueType::Loop => 4,
-        };
-        buffer.extend_from_slice(&status.to_be_bytes());
-
-        // Time position in milliseconds (4 bytes)
-        buffer.extend_from_slice(&(cue.time_ms as u32).to_be_bytes());
-
-        // Loop end time in ms (4 bytes) - 0xFFFFFFFF if not a loop
-        if cue.loop_ms > 0.0 {
-            buffer.extend_from_slice(&((cue.time_ms + cue.loop_ms) as u32).to_be_bytes());
-        } else {
-            buffer.extend_from_slice(&0xFFFFFFFFu32.to_be_bytes());
-        }
-    }
-
-    buffer
-}
-
 /// Generate the ANLZ directory path for a track
 /// Format: PIONEER/USBANLZ/Pnnn/xxxxxxxx/ANLZ0000.DAT
 pub fn generate_anlz_path(track_id: u32) -> String {
@@ -680,17 +562,11 @@ pub fn generate_ext_file(
     let pwv4_section = generate_pwv4_section(&waveform.color_preview);
     let pwv5_section = generate_pwv5_section(&waveform.detail);
 
-    // rekordbox always writes both cue lists (hot=1 then memory=0), even empty.
-    let (pcob_hot, pcob_mem) = if cue_points.is_empty() {
-        (generate_pcob_empty(1), generate_pcob_empty(0))
-    } else {
-        (generate_pcob_section(cue_points), generate_pcob_empty(0))
-    };
-    let (pco2_hot, pco2_mem) = if cue_points.is_empty() {
-        (generate_pco2_empty(1), generate_pco2_empty(0))
-    } else {
-        (generate_pco2_section(cue_points), generate_pco2_empty(0))
-    };
+    // PCOB goes on from the .DAT; PCO2 has them all.
+    let pcob_hot = generate_pcob_section(CueList::Hot, &hot_cues(cue_points, 4, 8));
+    let pcob_mem = generate_pcob_section(CueList::Memory, &[]);
+    let pco2_hot = generate_pco2_section(CueList::Hot, &hot_cues(cue_points, 1, 8));
+    let pco2_mem = generate_pco2_section(CueList::Memory, &memory_cues(cue_points));
 
     let sections_size = ppth_section.len()
         + pwv3_section.len()
@@ -750,7 +626,7 @@ pub fn generate_2ex_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::track::{Beat, WaveformColorEntry, WaveformColumn};
+    use crate::track::{Beat, HotCueColor, WaveformColorEntry, WaveformColumn};
 
     #[test]
     fn test_anlz_path_generation() {
@@ -841,8 +717,15 @@ mod tests {
         let grid = BeatGrid::constant_tempo(128.0, 0.0, 5000.0);
         let waveform = Waveform::default();
 
-        let data =
-            generate_dat_file(&grid, &waveform, "/Contents/test.mp3", 5_000_000, 220_500).unwrap();
+        let data = generate_dat_file(
+            &grid,
+            &waveform,
+            "/Contents/test.mp3",
+            &[],
+            5_000_000,
+            220_500,
+        )
+        .unwrap();
 
         // Should start with PMAI
         assert_eq!(&data[0..4], b"PMAI");
@@ -889,44 +772,20 @@ mod tests {
     }
 
     #[test]
-    fn test_pcob_section() {
-        let cues = vec![
-            CuePoint {
-                hot_cue: 1,
-                cue_type: CueType::Cue,
-                time_ms: 5000.0,
-                loop_ms: 0.0,
-                comment: None,
-                color: None,
-            },
-            CuePoint {
-                hot_cue: 2,
-                cue_type: CueType::Loop,
-                time_ms: 10000.0,
-                loop_ms: 4000.0,
-                comment: None,
-                color: None,
-            },
-        ];
-
-        let section = generate_pcob_section(&cues);
-
-        // Check tag
-        assert_eq!(&section[0..4], b"PCOB");
-
-        // Entry count (at offset 18-19, u16)
-        let count = u16::from_be_bytes([section[18], section[19]]);
-        assert_eq!(count, 2);
-    }
-
-    #[test]
     fn test_ext_file_differs_from_dat() {
         let grid = BeatGrid::constant_tempo(128.0, 0.0, 5000.0);
         let waveform = Waveform::default();
         let cues: Vec<CuePoint> = Vec::new();
 
-        let dat_data =
-            generate_dat_file(&grid, &waveform, "/Contents/test.mp3", 5_000_000, 220_500).unwrap();
+        let dat_data = generate_dat_file(
+            &grid,
+            &waveform,
+            "/Contents/test.mp3",
+            &[],
+            5_000_000,
+            220_500,
+        )
+        .unwrap();
         let ext_data = generate_ext_file(&grid, &waveform, "/Contents/test.mp3", &cues).unwrap();
 
         // EXT should be larger than DAT (includes PWV3)
@@ -937,23 +796,100 @@ mod tests {
         assert_eq!(&ext_data[0..4], b"PMAI");
     }
 
+    fn cue(hot_cue: u8, time_ms: f64) -> CuePoint {
+        CuePoint {
+            hot_cue,
+            time_ms,
+            ..Default::default()
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        let words: Vec<_> = bytes
+            .chunks(4)
+            .map(|w| w.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .collect();
+        words.join(" ")
+    }
+
+    /// The tags called `name` in a whole file.
+    fn tags<'a>(file: &'a [u8], name: &[u8]) -> Vec<&'a [u8]> {
+        let size = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let (mut at, mut found) = (size(4), Vec::new());
+        while at < file.len() {
+            let next = at + size(at + 8);
+            if &file[at..at + 4] == name {
+                found.push(&file[at..next]);
+            }
+            at = next;
+        }
+        assert_eq!(at, file.len());
+        found
+    }
+
+    /// Layout copied from a stick written by rekordbox 6.8.4.
     #[test]
-    fn test_ext_file_with_cues() {
+    fn cues_are_written_as_rekordbox_does() {
+        assert_eq!(
+            hex(&generate_pcob_section(CueList::Hot, &[&cue(3, 241_522.4)])),
+            "50434f42 00000018 00000050 00000001 00000001 ffffffff \
+             50435054 0000001c 00000038 00000003 00000000 00010000 ffffffff 010003e8 0003af72 \
+             ffffffff 00000000 00000000 00000000 00000000"
+        );
+        let plain = format!("{} {}", "00000000 001aff00", ["00000000"; 10].join(" "));
+        assert_eq!(
+            hex(&generate_pco2_section(CueList::Hot, &[&cue(8, 341_025.0)])),
+            "50434f32 00000014 0000006c 00000001 00010000 \
+             50435032 00000010 00000058 00000008 010003e8 00053421 ffffffff 00010000 \
+             00000000 00000000 "
+                .to_string()
+                + &plain
+        );
+        assert_eq!(
+            hex(&generate_pcob_section(CueList::Memory, &[])),
+            "50434f42 00000018 00000018 00000000 00000000 ffffffff"
+        );
+        assert_eq!(
+            hex(&generate_pco2_section(CueList::Memory, &[])),
+            "50434f32 00000014 00000014 00000000 00000000"
+        );
+    }
+
+    #[test]
+    fn a_cue_carries_its_name_and_colour() {
+        let mut named = cue(1, 0.0);
+        named.comment = Some("Ñu".into());
+        named.color = HotCueColor::from_code(0x2A);
+        let entry = pco2_entry(&named);
+        assert_eq!(entry.len(), 88 + 6);
+        assert_eq!(
+            hex(&entry[40..54]),
+            "00000006 00d10075 00002ae6 2828" // length, text and NUL, then the colour
+        );
+        assert!(entry[54..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn each_file_has_the_cues_rekordbox_puts_in_it() {
         let grid = BeatGrid::constant_tempo(128.0, 0.0, 5000.0);
         let waveform = Waveform::default();
-        let cues = vec![CuePoint {
-            hot_cue: 1,
-            cue_type: CueType::Cue,
-            time_ms: 1000.0,
-            loop_ms: 0.0,
-            comment: None,
-            color: None,
-        }];
+        let mut cues: Vec<_> = (1..=8).rev().map(|n| cue(n, 100.0)).collect();
+        cues.push(cue(0, 900.0));
+        let slots = |tag: &[u8], header: usize, entry: usize| -> Vec<u8> {
+            tag[header..].chunks(entry).map(|e| e[15]).collect()
+        };
 
-        let ext_data = generate_ext_file(&grid, &waveform, "/Contents/test.mp3", &cues).unwrap();
+        let dat = generate_dat_file(&grid, &waveform, "/a.mp3", &cues, 1, 1).unwrap();
+        let pcob = tags(&dat, b"PCOB");
+        assert_eq!(slots(pcob[0], 24, 56), [1, 2, 3]);
+        assert_eq!(slots(pcob[1], 24, 56), [0]);
 
-        // Should contain PCOB section somewhere in the file
-        let ext_str = String::from_utf8_lossy(&ext_data);
-        assert!(ext_str.contains("PCOB"));
+        let ext = generate_ext_file(&grid, &waveform, "/a.mp3", &cues).unwrap();
+        let pcob = tags(&ext, b"PCOB");
+        assert_eq!(slots(pcob[0], 24, 56), [4, 5, 6, 7, 8]);
+        assert!(slots(pcob[1], 24, 56).is_empty());
+        let pco2 = tags(&ext, b"PCO2");
+        assert_eq!(slots(pco2[0], 20, 88), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(slots(pco2[1], 20, 88), [0]);
     }
 }

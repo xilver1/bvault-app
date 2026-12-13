@@ -2,8 +2,6 @@
 //! properties and embedded tag metadata rekordbox stores. Pure front-end — no
 //! filesystem walking, no cache, no playlist knowledge.
 
-use std::io::{Read, Seek, SeekFrom};
-
 use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::formats::{FormatOptions, FormatReader};
@@ -12,7 +10,7 @@ use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
 use tracing::debug;
 
-use bvault_core::FileType;
+use bvault_core::{FileType, Mp3Header};
 
 use crate::{Error, Result};
 
@@ -44,7 +42,7 @@ pub struct Metadata {
 /// sample rate). None of it is kept: tracks can be hours long.
 ///
 /// Times are those of rekordbox and the players, which hear the header frame of an MP3
-/// made by LAME as a moment of silence. See [`has_lame_header`].
+/// made by LAME as a moment of silence. See [`Mp3Header`].
 ///
 /// `hint_ext` is the extension without the dot; it helps Symphonia probe and
 /// sets the `FileType` rekordbox records.
@@ -53,7 +51,10 @@ pub fn decode(
     hint_ext: Option<&str>,
     mut on_samples: impl FnMut(&[f32], u32),
 ) -> Result<AudioInfo> {
-    let leading_silence = has_lame_header(&mut source)?;
+    let header = match source.is_seekable() {
+        true => Mp3Header::read(&mut *source)?,
+        false => None,
+    };
     let mss = MediaSourceStream::new(source, Default::default());
 
     let mut hint = Hint::new();
@@ -105,11 +106,10 @@ pub fn decode(
 
     let mut chunk: Vec<f32> = Vec::new();
     let mut total_samples = 0u64;
-    if leading_silence {
-        // One frame, of which the older, slower formats have half.
-        let frame = if sample_rate >= 32_000 { 1152 } else { 576 };
-        on_samples(&vec![0.0; frame], sample_rate);
-        total_samples += frame as u64;
+    let silence = header.map_or(0, |header| header.silence(sample_rate)) as usize;
+    if silence > 0 {
+        on_samples(&vec![0.0; silence], sample_rate);
+        total_samples += silence as u64;
     }
 
     loop {
@@ -156,51 +156,6 @@ pub fn decode(
         file_type,
         metadata,
     })
-}
-
-/// Is it an MP3 whose first frame carries no sound but a header signed by LAME?
-///
-/// Decoders skip that frame, and so do rekordbox and the players unless LAME signed it:
-/// then everything is 26 ms later for them. FFmpeg signs as `Lavc`, and some as `Lame`,
-/// which don't count. Found by comparing with rekordbox's analyses: 48 tracks of 48.
-fn has_lame_header(source: &mut Box<dyn MediaSource>) -> Result<bool> {
-    if !source.is_seekable() {
-        return Ok(false);
-    }
-    let start = source.stream_position()?;
-    let mut head = [0u8; 10];
-    let mut frame = Vec::new();
-    if source.read(&mut head)? == head.len() {
-        let tag = match &head {
-            // ID3v2, whose size has seven bits in each byte.
-            [b'I', b'D', b'3', _, _, _, size @ ..] => {
-                10 + size.iter().fold(0, |n, b| n << 7 | u64::from(b & 0x7F))
-            }
-            _ => 0,
-        };
-        source.seek(SeekFrom::Start(start + tag))?;
-        // The header comes right after the frame's side information.
-        source.by_ref().take(200).read_to_end(&mut frame)?;
-    }
-    source.seek(SeekFrom::Start(start))?;
-    let is_mp3 = matches!(frame[..], [0xFF, second, ..] if second & 0xE6 == 0xE2);
-    Ok(is_mp3 && signature(&frame) == Some(b"LAME"))
-}
-
-/// Who signed the `Xing` or `Info` header of an MP3 frame.
-fn signature(frame: &[u8]) -> Option<&[u8]> {
-    let at = frame
-        .windows(4)
-        .position(|w| w == b"Xing" || w == b"Info")?;
-    let flags = *frame.get(at + 7)?;
-    // Optional fields: frames, bytes, table of contents, quality.
-    let fields: usize = [4, 4, 100, 4]
-        .iter()
-        .enumerate()
-        .filter(|(bit, _)| flags & 1 << bit != 0)
-        .map(|(_, size)| size)
-        .sum();
-    frame.get(at + 8 + fields..)?.get(..4)
 }
 
 /// Read standard tags. Only the fields rekordbox needs are extracted.
@@ -254,47 +209,5 @@ fn append_mono_f32(buffer: &AudioBufferRef, out: &mut Vec<f32>) {
             }
         }
         _ => debug!("unsupported sample format, skipping packet"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    /// The start of an MP3: ID3 tag, frame header, side information, Info header.
-    fn mp3(tag: usize, signed: &[u8]) -> Box<dyn MediaSource> {
-        let mut file = Vec::new();
-        if tag > 0 {
-            file.extend(b"ID3\x04\0\0");
-            file.extend([0, 0, (tag >> 7) as u8, (tag & 0x7F) as u8]);
-            file.resize(10 + tag, 0);
-        }
-        file.extend([0xFF, 0xFB, 0x90, 0x64]);
-        file.extend([0; 32]);
-        file.extend(b"Info\0\0\0\x0F");
-        file.extend([0; 112]);
-        file.extend(signed);
-        file.extend([0; 400]);
-        Box::new(Cursor::new(file))
-    }
-
-    #[test]
-    fn only_the_header_of_lame_takes_time() {
-        for tag in [0, 45, 1000] {
-            for (signed, expected) in [
-                (b"LAME3.100", true),
-                (b"Lavc61.19", false),
-                (b"Lame3.100", false),
-            ] {
-                let mut source = mp3(tag, signed);
-                assert_eq!(has_lame_header(&mut source).unwrap(), expected);
-                assert_eq!(source.stream_position().unwrap(), 0);
-            }
-        }
-        for other in [&b""[..], b"fLaC", b"RIFF....WAVEfmt LAME"] {
-            let mut source: Box<dyn MediaSource> = Box::new(Cursor::new(other.to_vec()));
-            assert!(!has_lame_header(&mut source).unwrap());
-        }
     }
 }

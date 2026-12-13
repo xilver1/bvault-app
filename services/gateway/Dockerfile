@@ -20,7 +20,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 COPY --from=planner /app/recipe.json recipe.json
 # `-p` scopes the cook to the gateway's dependency subtree only. The gateway
-# doesn't depend on bvault-core, so this compiles no formats/audio code and
+# uses bvault-core without its features, so this compiles no audio code and
 # no OpenSSL. Cached until Cargo.toml / Cargo.lock change.
 RUN cargo chef cook --release -p bvault-gateway --recipe-path recipe.json
 COPY . .

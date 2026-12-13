@@ -8,6 +8,8 @@ name = "gateway"
 path = "src/main.rs"
 
 [dependencies]
+# Formats only: without its features it is small.
+bvault-core = { path = "../../crates/bvault-core" }
 bvault-jobs = { path = "../../crates/bvault-jobs" }
 bvault-meta = { path = "../../crates/bvault-meta" }
 bvault-store = { path = "../../crates/bvault-store" }

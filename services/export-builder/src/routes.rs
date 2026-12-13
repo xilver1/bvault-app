@@ -33,7 +33,8 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use bvault_export::{
-    assign_ids, build_export, read_pdb, ExportInput, ExportTrack, Manifest, PlaylistInput, Source,
+    assign_ids, build_export, read_pdb, CuePoint, ExportInput, ExportTrack, HotCueColor, Manifest,
+    Marks, PlaylistInput, Source,
 };
 
 use crate::builds::Progress;
@@ -218,6 +219,8 @@ async fn create_export(
     }
 
     let track_ids = assign_ids(&exported, &req.track_ids)?;
+    let exported: Vec<String> = exported.into_iter().collect();
+    let mut marks = st.meta.marks_by_hash(user.id, &exported).await?;
     let tracks: Vec<ExportTrack> = track_ids
         .iter()
         .filter_map(|(hash, id)| {
@@ -225,6 +228,7 @@ async fn create_export(
                 id: *id,
                 raw_location: locations.remove(hash)?,
                 hash: hash.clone(),
+                marks: marks.remove(hash).map(to_export).unwrap_or_default(),
             })
         })
         .collect();
@@ -257,6 +261,20 @@ async fn create_export(
     });
     let body = Json(serde_json::json!({ "export_id": id }));
     Ok((StatusCode::ACCEPTED, body).into_response())
+}
+
+fn to_export(marks: bvault_meta::Marks) -> Marks {
+    let cues = marks.cues.into_iter().map(|cue| CuePoint {
+        hot_cue: cue.slot,
+        time_ms: cue.time_ms,
+        comment: Some(cue.name),
+        color: HotCueColor::from_code(cue.color),
+        ..Default::default()
+    });
+    Marks {
+        grid: marks.grid.map(|grid| (grid.bpm, grid.downbeat_ms)),
+        cues: cues.collect(),
+    }
 }
 
 /// An export ready to be built.

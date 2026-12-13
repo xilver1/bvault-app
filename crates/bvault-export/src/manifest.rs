@@ -5,6 +5,8 @@
 //! pulling this crate (and SQLCipher/OpenSSL). It's re-exported here unchanged,
 //! so every server-side call site keeps using `bvault_export::Manifest` etc.
 
+use bvault_core::CuePoint;
+
 pub use bvault_manifest::{Manifest, ManifestEntry, Source};
 
 /// Input to a build.
@@ -17,6 +19,13 @@ pub struct ExportInput<'a> {
     pub profile_name: &'a str,
 }
 
+#[derive(Default)]
+pub struct Marks {
+    /// Tempo, and where some bar starts, in milliseconds. None is the analysis' own.
+    pub grid: Option<(f64, f64)>,
+    pub cues: Vec<CuePoint>,
+}
+
 pub struct ExportTrack {
     /// Ties together the PDB row, the ANLZ path and the device-library row. A
     /// track that is already on the stick must keep the id it has there.
@@ -24,6 +33,8 @@ pub struct ExportTrack {
     pub hash: String,
     /// Where the audio is, relative to the raw store.
     pub raw_location: String,
+    /// What its owner put on top of the analysis.
+    pub marks: Marks,
 }
 
 /// One playlist: a name and its member hashes, in playing order.

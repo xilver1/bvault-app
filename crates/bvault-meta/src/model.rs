@@ -60,6 +60,37 @@ pub struct Playlist {
     pub track_count: i64,
 }
 
+/// What a user changed or added on top of a track's analysis. Kept apart from it
+/// because the analysis never changes, and everyone with the same file shares it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Marks {
+    /// None is the analysis' own.
+    pub grid: Option<Grid>,
+    pub cues: Vec<Cue>,
+}
+
+/// A beat grid of constant tempo. Times are those of rekordbox, from the very start
+/// of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Grid {
+    pub bpm: f64,
+    /// Where some bar starts, whichever.
+    pub downbeat_ms: f64,
+}
+
+/// A hot cue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cue {
+    /// 1 to 8, which players call A to H.
+    pub slot: u8,
+    pub time_ms: f64,
+    /// Code in rekordbox's palette; 0 for none.
+    #[serde(default)]
+    pub color: u8,
+    #[serde(default)]
+    pub name: String,
+}
+
 /// A submission batch — the durable record of an "analyze these playlists"
 /// request. `hashes` is the full submitted member set (the progress
 /// denominator); `done`/`failed` are derived by the gateway from the artifact

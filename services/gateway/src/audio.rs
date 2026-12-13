@@ -91,9 +91,23 @@ struct Detail {
     entries: Vec<Entry>,
 }
 /// A 150th of a second. The preview has a height too, but it is clipped in loud music.
-#[derive(Deserialize)]
+/// Red, green and blue are bass, mids and highs, from 0 to 7; the height goes to 31.
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(default)]
 struct Entry {
+    red: u8,
+    green: u8,
+    blue: u8,
     height: u8,
+}
+
+impl Entry {
+    /// Packed as rekordbox does: three bits for each colour and five for the height.
+    fn packed(self) -> [u8; 2] {
+        let [red, green, blue] = [self.red, self.green, self.blue].map(|v| u16::from(v & 7));
+        let height = u16::from(self.height & 31);
+        (red << 13 | green << 10 | blue << 7 | height << 2).to_be_bytes()
+    }
 }
 #[derive(Deserialize)]
 struct Preview {
@@ -111,12 +125,42 @@ pub async fn waveform(
     State(st): State<AppState>,
     Path(hash): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
+    let waveform = from_analysis(st, user, hash, |a| reduce(&a.waveform)).await?;
+    Ok(([(header::CACHE_CONTROL, IMMUTABLE)], Json(waveform)))
+}
+
+/// The whole track at 150 columns per second, two bytes each: see [`Entry::packed`].
+/// Enough to zoom in to a single beat, and 150 KB for eight minutes.
+pub async fn detail(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Path(hash): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let columns = from_analysis(st, user, hash, |analysis| {
+        let entries = analysis.waveform.detail.entries.iter();
+        entries.flat_map(|e| e.packed()).collect::<Vec<u8>>()
+    })
+    .await?;
+    let headers = [
+        (header::CACHE_CONTROL, IMMUTABLE),
+        (header::CONTENT_TYPE, "application/octet-stream"),
+    ];
+    Ok((headers, columns))
+}
+
+/// What `read` makes of the analysis of one of the user's tracks.
+async fn from_analysis<T: Send + 'static>(
+    st: AppState,
+    user: AuthUser,
+    hash: String,
+    read: impl FnOnce(&Analysis) -> T + Send + 'static,
+) -> ApiResult<T> {
     st.meta
         .get_track_by_hash(user.id, &hash)
         .await?
         .ok_or(GatewayError::NotFound)?;
     // A couple of megabytes to read and parse: not on the async thread.
-    let waveform = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         // Not analyzed yet, or never will be.
         let revision = st.artifacts.revision(&hash).unwrap_or_default();
         let bytes = st
@@ -128,13 +172,12 @@ pub async fn waveform(
                 if revision < 2 {
                     analysis.realign();
                 }
-                reduce(&analysis.waveform)
+                read(&analysis)
             })
             .map_err(|e| GatewayError::Internal(format!("analysis of {hash}: {e}")))
     })
     .await
-    .map_err(|e| GatewayError::Internal(e.to_string()))??;
-    Ok(([(header::CACHE_CONTROL, IMMUTABLE)], Json(waveform)))
+    .map_err(|e| GatewayError::Internal(e.to_string()))?
 }
 
 impl Analysis {
@@ -208,7 +251,13 @@ mod tests {
     fn waveforms(entries: Vec<u8>, columns: Vec<u8>) -> Waveforms {
         Waveforms {
             detail: Detail {
-                entries: entries.into_iter().map(|height| Entry { height }).collect(),
+                entries: entries
+                    .into_iter()
+                    .map(|height| Entry {
+                        height,
+                        ..Default::default()
+                    })
+                    .collect(),
             },
             color_preview: Preview {
                 columns: columns

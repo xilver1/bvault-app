@@ -10,6 +10,7 @@
 pub mod anlz;
 pub mod auxiliary;
 pub mod error;
+pub mod mp3;
 pub mod page;
 pub mod pdb;
 pub mod reader;
@@ -33,6 +34,7 @@ pub use auxiliary::{
     generate_djprofile, ARTWORK_FULL_SIZE, ARTWORK_THUMBNAIL_SIZE,
 };
 pub use error::{Error, Result};
+pub use mp3::{android_lag_ms, Mp3Header};
 pub use pdb::PdbBuilder;
 pub use reader::{read_pdb, PdbContent, PdbPlaylist, PdbTrack};
 pub use track::{

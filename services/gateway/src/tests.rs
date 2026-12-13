@@ -691,8 +691,89 @@ async fn a_waveform_exists_once_analyzed(pool: PgPool) {
         assert_eq!(waveform[series], json!(vec![value; 400]), "{series}");
     }
 
+    let detail = format!("{path}/detail");
+    let (token, owner) = s.login("/auth/register", "owner", Value::Null).await;
+    s.track(owner, "aa11", "One").await;
+    let response = s.send(&token, Request::get(&detail)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.body(), &[0b1110_0100, 0b0100_1000].repeat(9000));
+
     let stranger = s.user("other").await;
+    for path in [path, &detail] {
+        assert_eq!(s.get(stranger, path).await.0, StatusCode::NOT_FOUND);
+    }
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn marks_belong_to_a_user_and_dont_overwrite_each_other(pool: PgPool) {
+    let s = Server::new(pool);
+    let (user, other) = (s.user("dj").await, s.user("other").await);
+    s.track(user, "aa11", "One").await;
+    s.track(other, "aa11", "One").await;
+    let path = "/tracks/aa11/marks";
+
+    let (status, marks) = s.get(user, path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (
+            &marks["version"],
+            &marks["grid"],
+            &marks["cues"],
+            &marks["analyzed"]
+        ),
+        (&json!(0), &Value::Null, &json!([]), &Value::Null)
+    );
+
+    let beats = json!([{"beat_number": 4, "time_ms": 100.0}, {"beat_number": 1, "time_ms": 600.0}]);
+    let analysis = json!({"duration_secs": 60.0, "sample_rate": 44100, "bpm": 120.0, "file_size": 5, "beat_grid": {"beats": beats}});
+    let bytes = analysis.to_string();
+    let artifacts = &s.state.artifacts;
+    artifacts
+        .put("aa11", &[("analysis.json", bytes.as_bytes())])
+        .unwrap();
+    let (_, marks) = s.get(user, path).await;
+    let analyzed = json!({"bpm": 120.0, "downbeat_ms": 600.0});
+    assert_eq!(marks["analyzed"], analyzed);
+
+    let cue = json!({"slot": 1, "time_ms": 600.0, "color": 42, "name": "Drop"});
+    let change = |version: i32, bpm: f64| json!({"version": version, "grid": {"bpm": bpm, "downbeat_ms": 610.5}, "cues": [cue]});
+    let put = |user, body| s.call(user, "PUT", path, Some(body));
+    let saved = put(user, change(0, 121.0)).await;
+    assert_eq!(saved.0, StatusCode::OK);
+    // Another phone that hadn't seen that change.
+    let late = put(user, change(0, 90.0)).await;
+    assert_eq!(late.0, StatusCode::CONFLICT);
+    let next = put(user, change(1, 122.0)).await;
+    assert_eq!(next.0, StatusCode::OK);
+
+    let (_, marks) = s.get(user, path).await;
+    assert_eq!(
+        (&marks["version"], &marks["cues"]),
+        (&json!(2), &json!([cue]))
+    );
+    assert_eq!(marks["analyzed"], analyzed);
+    assert_eq!(s.get(user, "/tracks").await.1[0]["bpm"], json!(122.0));
+
+    // Whoever has the same file has their own.
+    assert_eq!(s.get(other, path).await.1["version"], json!(0));
+    assert_eq!(s.get(other, "/tracks").await.1[0]["bpm"], json!(120.0));
+    let stranger = s.user("stranger").await;
     assert_eq!(s.get(stranger, path).await.0, StatusCode::NOT_FOUND);
+    let denied = put(stranger, change(0, 120.0)).await;
+    assert_eq!(denied.0, StatusCode::NOT_FOUND);
+
+    let wrong = |cues: Value| json!({"version": 2, "grid": null, "cues": cues});
+    for cues in [
+        json!([{"slot": 0, "time_ms": 1.0}]),
+        json!([{"slot": 1, "time_ms": 1.0}, {"slot": 1, "time_ms": 2.0}]),
+        json!([{"slot": 1, "time_ms": -1.0}]),
+        json!([{"slot": 1, "time_ms": 1.0, "color": 2}]),
+    ] {
+        let response = put(user, wrong(cues)).await;
+        assert_eq!(response.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(put(user, change(2, 5.0)).await.0, StatusCode::BAD_REQUEST);
 }
 
 /// Downloading a track again used to keep whatever analysis it had, however wrong.

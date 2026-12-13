@@ -466,6 +466,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bvault-auth",
+ "bvault-core",
  "bvault-hash",
  "bvault-jobs",
  "bvault-meta",

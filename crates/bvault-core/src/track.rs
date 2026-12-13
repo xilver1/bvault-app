@@ -226,6 +226,16 @@ impl BeatGrid {
         }
     }
 
+    /// Beats at a constant tempo over the whole track, the first of a bar being at
+    /// `downbeat_ms`: whichever it is, there are beats before it too.
+    pub fn through(bpm: f64, downbeat_ms: f64, duration_ms: f64) -> Self {
+        let beat_ms = 60_000.0 / bpm;
+        let before = (downbeat_ms / beat_ms).floor();
+        let first_in_bar = (-before as i64).rem_euclid(4) as u8 + 1;
+        Self::constant_tempo(bpm, downbeat_ms - before * beat_ms, duration_ms)
+            .starting_at(first_in_bar)
+    }
+
     /// The same beats, the first of them being this one (1 to 4) of its bar.
     pub fn starting_at(mut self, first_in_bar: u8) -> Self {
         for (i, beat) in self.beats.iter_mut().enumerate() {
@@ -262,81 +272,60 @@ pub enum CueType {
     Loop = 5,
 }
 
-/// Hot cue color palette (63 colors supported by CDJs)
-/// Common colors: Green=0x00, Cyan=0x09, Orange=0x22, Red=0x2A, Purple=0x3E
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+/// Colour of a hot cue: its place in rekordbox's palette, and the colour itself.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HotCueColor {
-    /// Palette index (0x00-0x3E, 63 colors total)
     pub palette_index: u8,
-    /// RGB values for LED illumination
     pub red: u8,
     pub green: u8,
     pub blue: u8,
 }
 
 impl HotCueColor {
-    /// Standard hot cue colors with their palette indices
-    pub const GREEN: HotCueColor = HotCueColor {
-        palette_index: 0x00,
-        red: 0x28,
-        green: 0xE2,
-        blue: 0x14,
-    };
-    pub const CYAN: HotCueColor = HotCueColor {
-        palette_index: 0x09,
-        red: 0x00,
-        green: 0xE0,
-        blue: 0xFF,
-    };
-    pub const BLUE: HotCueColor = HotCueColor {
-        palette_index: 0x11,
-        red: 0x00,
-        green: 0x50,
-        blue: 0xFF,
-    };
-    pub const PURPLE: HotCueColor = HotCueColor {
-        palette_index: 0x3E,
-        red: 0x64,
-        green: 0x73,
-        blue: 0xFF,
-    };
-    pub const PINK: HotCueColor = HotCueColor {
-        palette_index: 0x1A,
-        red: 0xFF,
-        green: 0x00,
-        blue: 0xC8,
-    };
-    pub const RED: HotCueColor = HotCueColor {
-        palette_index: 0x2A,
-        red: 0xE6,
-        green: 0x28,
-        blue: 0x28,
-    };
-    pub const ORANGE: HotCueColor = HotCueColor {
-        palette_index: 0x22,
-        red: 0xFF,
-        green: 0xA0,
-        blue: 0x00,
-    };
-    pub const YELLOW: HotCueColor = HotCueColor {
-        palette_index: 0x32,
-        red: 0xFF,
-        green: 0xFF,
-        blue: 0x00,
-    };
+    /// The sixteen that rekordbox offers, in the order it shows them.
+    pub const PALETTE: [(u8, u32); 16] = [
+        (0x31, 0xDE44CF),
+        (0x38, 0xB432FF),
+        (0x3C, 0xAA72FF),
+        (0x3E, 0x6473FF),
+        (0x01, 0x305AFF),
+        (0x05, 0x50B4FF),
+        (0x09, 0x00E0FF),
+        (0x0E, 0x1FA392),
+        (0x12, 0x10B176),
+        (0x16, 0x28E214),
+        (0x1A, 0xA5E116),
+        (0x1E, 0xB4BE04),
+        (0x20, 0xC3AF04),
+        (0x26, 0xE0641B),
+        (0x2A, 0xE62828),
+        (0x2D, 0xFF127B),
+    ];
 
-    /// Get default color for a hot cue slot (A-H)
-    pub fn default_for_slot(slot: u8) -> Self {
-        match slot {
-            1 => Self::GREEN,
-            2 => Self::CYAN,
-            3 => Self::BLUE,
-            4 => Self::PURPLE,
-            5 => Self::PINK,
-            6 => Self::RED,
-            7 => Self::ORANGE,
-            8 => Self::YELLOW,
-            _ => Self::GREEN,
+    /// The colour rekordbox calls `code`; zero is having chosen none.
+    pub fn from_code(code: u8) -> Option<Self> {
+        if code == 0 {
+            return Some(Self::default());
+        }
+        let (_, rgb) = Self::PALETTE.into_iter().find(|(c, _)| *c == code)?;
+        let [_, red, green, blue] = rgb.to_be_bytes();
+        Some(Self {
+            palette_index: code,
+            red,
+            green,
+            blue,
+        })
+    }
+}
+
+impl Default for HotCueColor {
+    /// What rekordbox writes when nobody chose one.
+    fn default() -> Self {
+        Self {
+            palette_index: 0,
+            red: 0x1A,
+            green: 0xFF,
+            blue: 0x00,
         }
     }
 }
@@ -563,6 +552,22 @@ mod tests {
         assert!(grid.len() > 20);
         assert_eq!(grid.beats[0].beat_number, 1);
         assert_eq!(grid.beats[0].tempo_100, 12800);
+    }
+
+    #[test]
+    fn a_grid_goes_both_ways_from_its_downbeat() {
+        // 120 BPM with the 1 at 5.2 s: ten beats fit before it, and one is at 0.2 s.
+        let grid = BeatGrid::through(120.0, 5200.0, 10_000.0);
+        let at = |i: usize| (grid.beats[i].beat_number, grid.beats[i].time_ms.round());
+        assert_eq!((at(0), at(1), at(2)), ((3, 200.0), (4, 700.0), (1, 1200.0)));
+        assert_eq!(at(10), (1, 5200.0));
+        assert_eq!(grid.len(), 20);
+        // Placed before the start, or exactly on it.
+        assert_eq!(
+            BeatGrid::through(120.0, -100.0, 999.0).beats[0].beat_number,
+            2
+        );
+        assert_eq!(BeatGrid::through(120.0, 0.0, 999.0).beats[0].beat_number, 1);
     }
 
     #[test]
