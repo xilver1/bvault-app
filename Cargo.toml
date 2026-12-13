@@ -17,6 +17,7 @@ members = [
     "services/analysis-worker",
     "services/export-builder",
     "services/gateway",
+    "services/soulseek-ingest",
 ]
 
 [workspace.package]

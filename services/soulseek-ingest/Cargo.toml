@@ -1,0 +1,30 @@
+[package]
+name = "bvault-soulseek-ingest"
+version.workspace = true
+edition = "2021"
+
+[[bin]]
+name = "soulseek-ingest"
+path = "src/main.rs"
+
+[dependencies]
+bvault-jobs = { path = "../../crates/bvault-jobs" }
+bvault-analysis = { path = "../../crates/bvault-analysis" }
+bvault-telemetry = { path = "../../crates/bvault-telemetry" }
+
+tokio = { workspace = true, features = ["time"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+clap = { workspace = true }
+reqwest = { workspace = true }
+rustfft = { workspace = true }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4", "serde"] }
+# The kubelet's probe, and the stand-in for slskd that tests and `evaluate` search.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "multipart"] }
+
+[dev-dependencies]
+tempfile = "3"

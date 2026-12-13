@@ -60,6 +60,7 @@ impl Server {
                 analysis_max_attempts: 1,
                 session_ttl: Duration::from_secs(60),
                 yt_dlp_service_url: Some(yt_dlp_service_url.into()),
+                soulseek_enabled: true,
                 internal_api_key: Some(KEY.into()),
                 cookie_encryption_key: [0; 32],
             }),
@@ -1082,4 +1083,184 @@ async fn youtube_playlists_are_read_as_the_user(pool: PgPool) {
     assert!(cookies().await["checked_at"].is_string());
     assert_eq!(s.get(user, mine).await.0, StatusCode::PRECONDITION_FAILED);
     assert_eq!(cookies().await["status"], "expired");
+}
+
+// ---- Soulseek ------------------------------------------------------------------
+
+/// What soulseek-ingest leaves after a search.
+fn found_on_soulseek() -> Value {
+    let file = |user: &str, free: bool| {
+        json!({"username": user, "path": "Music\\Ana\\Solar Drift (Extended Mix).mp3",
+               "size": 14_000_000, "format": "mp3", "kbps": 320, "duration_secs": 372,
+               "free_slot": free, "queue": 0, "speed": 900_000})
+    };
+    json!({
+        "steps": [{"query": "ana solar drift", "files": 41}],
+        "reply": "Aquí está.",
+        "tracks": [
+            {"id": 1, "title": "Solar Drift", "artist": "Ana", "version": "Extended Mix",
+             "confidence": "high", "meets_request": true,
+             "files": [file("alice", false), file("bob", true)]},
+            {"id": 2, "title": "Solar Drift", "meets_request": false, "files": [file("carol", false)]},
+        ],
+        "trace": {"model": "m"},
+    })
+}
+
+impl Server {
+    async fn search(&self, user: Uuid, prompt: &str) -> i64 {
+        let body = json!({"prompt": prompt});
+        let (status, answer) = self
+            .call(user, "POST", "/soulseek/searches", Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        answer["id"].as_i64().unwrap()
+    }
+
+    /// Claim the next job of `kind` as soulseek-ingest does.
+    async fn claim(&self, kind: JobKind) -> bvault_jobs::Job {
+        let lease = Duration::from_secs(60);
+        self.state.queue.claim(kind, lease).await.unwrap().unwrap()
+    }
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_soulseek_search_can_be_followed_until_it_has_tracks(pool: PgPool) {
+    let s = Server::new(pool);
+    let user = s.user("dj").await;
+    let id = s.search(user, "  algo de Ana  ").await;
+    assert_eq!(s.search(user, "algo de Ana").await, id);
+    let path = format!("/soulseek/searches/{id}");
+
+    let (_, waiting) = s.get(user, &path).await;
+    assert_eq!(waiting["status"], "pending");
+    assert_eq!(waiting["mode"], "ai");
+    assert_eq!(waiting["tracks"], json!([]));
+
+    let job = s.claim(JobKind::SoulseekSearch).await;
+    assert_eq!(job.payload.0["prompt"], "algo de Ana");
+    let so_far = json!({"steps": [{"query": "ana", "files": null}]});
+    let lease = Duration::from_secs(60);
+    s.state.queue.progress(id, &so_far, lease).await.unwrap();
+    let (_, running) = s.get(user, &path).await;
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["steps"][0]["query"], "ana");
+
+    s.state
+        .queue
+        .complete_with(id, &found_on_soulseek())
+        .await
+        .unwrap();
+    let (_, done) = s.get(user, &path).await;
+    assert_eq!(done["reply"], "Aquí está.");
+    let track = &done["tracks"][0];
+    assert_eq!(track["file_name"], "Solar Drift (Extended Mix).mp3");
+    assert_eq!(track["sources"], 2);
+    assert_eq!(track["available_now"], true);
+    assert_eq!(track["download"], Value::Null);
+    // Neither who shares it nor how the model got there.
+    assert!(!done.to_string().contains("alice"));
+    assert_eq!(done["trace"], Value::Null);
+
+    let (_, list) = s.get(user, "/soulseek/searches").await;
+    assert_eq!(list[0]["prompt"], "algo de Ana");
+    assert_eq!(list[0]["track_count"], 2);
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn chosen_tracks_are_downloaded_into_the_playlist(pool: PgPool) {
+    let s = Server::new(pool);
+    let user = s.user("dj").await;
+    let id = s.search(user, "ana").await;
+    s.state
+        .queue
+        .complete_with(id, &found_on_soulseek())
+        .await
+        .unwrap();
+    let warm_up = s.playlist(user, "Warm up", &[]).await;
+    let path = format!("/soulseek/searches/{id}/downloads");
+    let ask = |ids: Value| json!({"track_ids": ids, "playlist_ids": [warm_up]});
+
+    let (status, _) = s.call(user, "POST", &path, Some(ask(json!([9])))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, answer) = s.call(user, "POST", &path, Some(ask(json!([1])))).await;
+    assert_eq!(answer["queued"], 1);
+
+    // Next to what comes from YouTube, whose own list stays as it was.
+    s.download(user, "https://yt/1", &[]).await;
+    let (_, all) = s.get(user, "/downloads").await;
+    assert_eq!(column(&all, "source"), ["youtube", "soulseek"]);
+    assert_eq!(all[1]["title"], "Ana - Solar Drift (Extended Mix)");
+    assert_eq!(all[1]["playlists"][0]["name"], "Warm up");
+    assert_eq!(column(&s.downloads(user).await, "url"), ["https://yt/1"]);
+
+    let job = s.claim(JobKind::SoulseekDownload).await;
+    assert_eq!(job.payload.0["track"]["files"][0]["username"], "alice");
+    assert_eq!(job.payload.0["search_id"], id);
+    let (_, search) = s.get(user, &format!("/soulseek/searches/{id}")).await;
+    assert_eq!(search["tracks"][0]["download"], "running");
+
+    // Nobody sent it. Asking again keeps the playlist.
+    let failure = json!({"ok": false, "error": "unavailable: 2 tried"});
+    s.report(user, job.id, failure).await;
+    let retry = format!("/downloads/{}/retry", job.id);
+    let (_, again) = s.call(user, "POST", &retry, None).await;
+    assert_ne!(again["job_id"], job.id);
+    let job = s.claim(JobKind::SoulseekDownload).await;
+    let (status, _) = s
+        .call(user, "POST", &format!("/downloads/{}/retry", job.id), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST); // under way
+    s.track(user, "ab01", "Solar Drift").await;
+    s.report(
+        user,
+        job.id,
+        json!({"ok": true, "result": {"hash": "ab01"}}),
+    )
+    .await;
+    let (_, tracks) = s.get(user, &format!("/playlists/{warm_up}/tracks")).await;
+    assert_eq!(column(&tracks, "hash"), ["ab01"]);
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn soulseek_searches_are_private_and_optional(pool: PgPool) {
+    let mut s = Server::new(pool);
+    let (owner, other) = (s.user("dj").await, s.user("guest").await);
+    let id = s.search(owner, "ana").await;
+    s.state
+        .queue
+        .complete_with(id, &found_on_soulseek())
+        .await
+        .unwrap();
+
+    let (_, list) = s.get(other, "/soulseek/searches").await;
+    assert_eq!(list, json!([]));
+    let (status, _) = s.get(other, &format!("/soulseek/searches/{id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let ask = json!({"track_ids": [1]});
+    let path = format!("/soulseek/searches/{id}/downloads");
+    let (status, _) = s.call(other, "POST", &path, Some(ask)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for prompt in ["   ".to_string(), "a".repeat(501)] {
+        let body = json!({"prompt": prompt});
+        let (status, _) = s
+            .call(owner, "POST", "/soulseek/searches", Some(body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // A server without it says so, instead of queueing what nobody will claim.
+    let mut config = (*s.state.config).clone();
+    config.soulseek_enabled = false;
+    s.state.config = Arc::new(config);
+    s.app = build_router(s.state.clone());
+    let body = json!({"prompt": "ana"});
+    let (status, _) = s
+        .call(owner, "POST", "/soulseek/searches", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }

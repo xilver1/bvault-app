@@ -528,6 +528,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "bvault-soulseek-ingest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bvault-analysis",
+ "bvault-jobs",
+ "bvault-telemetry",
+ "clap",
+ "futures-util",
+ "reqwest 0.12.28",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "bvault-store"
 version = "0.1.0"
 dependencies = [

@@ -15,6 +15,8 @@ pub enum GatewayError {
     Unauthorized,
     /// YouTube has to recognise the user for this, and it doesn't.
     YoutubeSignIn,
+    /// This server does without it: the named service is not deployed.
+    NotSetUp(&'static str),
     /// An internal failure with a message logged but not returned to the client.
     Internal(String),
     Meta(bvault_meta::Error),
@@ -42,6 +44,10 @@ impl IntoResponse for GatewayError {
             GatewayError::YoutubeSignIn => (
                 StatusCode::PRECONDITION_FAILED,
                 "YouTube needs the user to sign in again".to_string(),
+            ),
+            GatewayError::NotSetUp(what) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("{what} is not set up on this server"),
             ),
             GatewayError::Internal(detail) => {
                 error!(detail, "internal error");

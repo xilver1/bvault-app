@@ -183,6 +183,29 @@ impl Queue {
         Ok(())
     }
 
+    /// [`Queue::heartbeat`], leaving what there is so far for clients to see.
+    pub async fn progress(
+        &self,
+        job_id: i64,
+        so_far: &serde_json::Value,
+        lease: Duration,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            update jobs
+            set result = $2, locked_until = now() + make_interval(secs => $3),
+                updated_at = now()
+            where id = $1 and status = 'running'
+            "#,
+        )
+        .bind(job_id)
+        .bind(so_far)
+        .bind(lease.as_secs() as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Mark a job succeeded. Idempotent artifact writes make re-completing a
     /// reclaimed job harmless.
     pub async fn complete(&self, job_id: i64) -> Result<()> {
@@ -319,30 +342,31 @@ impl Queue {
             .collect())
     }
 
-    /// The jobs of `kind` a user asked for (by the payload's `user_id`), unfinished
+    /// The jobs of `kinds` a user asked for (by the payload's `user_id`), unfinished
     /// ones first and then the most recently finished. Only the latest job per
     /// dedup key: a retry replaces the attempt it repeats.
     pub async fn recent_of_user(
         &self,
-        kind: JobKind,
+        kinds: &[JobKind],
         user_id: &str,
         limit: i64,
     ) -> Result<Vec<Job>> {
         Ok(sqlx::query_as::<_, Job>(
             r#"
             select * from (
-                select distinct on (dedup_key)
+                select distinct on (kind, dedup_key)
                        id, kind, dedup_key, payload, status, attempts, max_attempts,
                        locked_until, last_error, created_at, finished_at, traceparent, result
                 from jobs
-                where kind = $1 and payload ->> 'user_id' = $2
-                order by dedup_key, id desc
+                -- As text, which needs no array type for the enum.
+                where kind::text = any($1) and payload ->> 'user_id' = $2
+                order by kind, dedup_key, id desc
             ) latest
             order by finished_at desc nulls first, id desc
             limit $3
             "#,
         )
-        .bind(kind)
+        .bind(kinds.iter().map(JobKind::as_str).collect::<Vec<_>>())
         .bind(user_id)
         .bind(limit)
         .fetch_all(&self.pool)

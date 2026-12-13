@@ -37,6 +37,8 @@ tags:
   - name: ingest
   - name: uploads
   - name: youtube
+  - name: soulseek
+    description: 503 on every endpoint of a server without a Soulseek account.
   - name: jobs
   - name: exports
     description: Served by the export-builder service.
@@ -971,6 +973,156 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  # -------------------------------------------------------------- soulseek
+  /soulseek/searches:
+    get:
+      tags: [soulseek]
+      operationId: listSoulseekSearches
+      summary: The user's latest searches
+      x-bvault-status: implemented
+      responses:
+        "200":
+          description: Searches, the latest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SoulseekSearchSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/NotSetUp" }
+    post:
+      tags: [soulseek]
+      operationId: startSoulseekSearch
+      summary: Look for music on Soulseek
+      description: |
+        Takes a few seconds, up to some minutes: poll `GET /soulseek/searches/{id}`. Nothing is
+        downloaded until the user chooses. Repeating a search in progress returns the same one.
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt: { type: string, maxLength: 500 }
+                mode: { $ref: "#/components/schemas/SoulseekSearchMode" }
+      responses:
+        "200":
+          description: Accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: { type: integer, format: int64 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/NotSetUp" }
+
+  /soulseek/searches/{id}:
+    get:
+      tags: [soulseek]
+      operationId: getSoulseekSearch
+      summary: A search, with what it has found
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/JobId" }]
+      responses:
+        "200":
+          description: The search. `tracks` and `reply` come when it succeeds; `steps`, as it goes.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SoulseekSearch" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /soulseek/searches/{id}/downloads:
+    post:
+      tags: [soulseek]
+      operationId: downloadFromSoulseek
+      summary: Download some of the tracks a search found
+      description: |
+        Each one appears in `GET /downloads`. Its sources are tried in turn until one sends a
+        file that is what it claims to be.
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/JobId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [track_ids]
+              properties:
+                track_ids:
+                  type: array
+                  items: { type: integer }
+                playlist_ids:
+                  type: array
+                  items: { type: string, format: uuid }
+                  description: The user's playlists the tracks join. 404 if any is not theirs.
+      responses:
+        "200":
+          description: Accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [queued]
+                properties:
+                  queued: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/NotSetUp" }
+
+  # ------------------------------------------------------------- downloads
+  /downloads:
+    get:
+      tags: [jobs]
+      operationId: listAllDownloads
+      summary: The user's downloads from any source
+      description: As `GET /ingest/ytdlp`, which only lists those from YouTube.
+      x-bvault-status: implemented
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 100, minimum: 1 }
+      responses:
+        "200":
+          description: Downloads.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Download" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /downloads/{id}/retry:
+    post:
+      tags: [jobs]
+      operationId: retryDownload
+      summary: Try a failed download again, for the same playlists
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/JobId" }]
+      responses:
+        "200":
+          description: Accepted, as a job that replaces the failed one.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job_id, status]
+                properties:
+                  job_id: { type: integer, format: int64 }
+                  status: { type: string, const: accepted }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   # ------------------------------------------------------------------ jobs
   /jobs/{id}:
     get:
@@ -1302,6 +1454,11 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
+    NotSetUp:
+      description: This server does not have that source of music.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
     TooLarge:
       description: Body exceeds the size limit.
 
@@ -1525,10 +1682,11 @@ components:
 
     Download:
       type: object
-      required: [job_id, url, title, status, error, track, playlists, created_at, finished_at]
+      required: [job_id, source, url, title, status, error, track, playlists, created_at, finished_at]
       properties:
         job_id: { type: integer, format: int64 }
-        url: { type: string }
+        source: { type: string, enum: [youtube, soulseek] }
+        url: { type: [string, "null"], description: Only from YouTube. }
         title: { type: [string, "null"], description: As named in the request. }
         status: { type: string, enum: [pending, running, succeeded, failed, dead] }
         error: { type: [string, "null"] }
@@ -1549,6 +1707,79 @@ components:
               name: { type: string }
         created_at: { type: string, format: date-time }
         finished_at: { type: [string, "null"], format: date-time }
+
+    SoulseekSearchMode:
+      type: string
+      enum: [ai, words]
+      default: ai
+      description: |
+        `ai`: the prompt says what the user wants, in any words. `words`: it is what the path of
+        the file must contain, and no model is used.
+
+    SoulseekSearchSummary:
+      type: object
+      required: [id, prompt, status, track_count, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        prompt: { type: string }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        track_count: { type: integer }
+        created_at: { type: string, format: date-time }
+
+    SoulseekSearch:
+      type: object
+      required: [id, prompt, mode, status, error, steps, reply, tracks]
+      properties:
+        id: { type: integer, format: int64 }
+        prompt: { type: string }
+        mode: { $ref: "#/components/schemas/SoulseekSearchMode" }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        error:
+          type: [string, "null"]
+          description: |
+            Starts with `soulseek_offline`, `ai_budget` (spent), `ai_unavailable` or
+            `search_failed`. With those of `ai`, a search in mode `words` can still work.
+        steps:
+          type: array
+          description: The searches made on the user's behalf.
+          items:
+            type: object
+            required: [query, files]
+            properties:
+              query: { type: string }
+              files: { type: [integer, "null"], description: How many it found. Null while it runs. }
+        reply: { type: [string, "null"], description: What the model says about what it found. }
+        tracks:
+          type: array
+          description: The most likely first.
+          items: { $ref: "#/components/schemas/SoulseekTrack" }
+
+    SoulseekTrack:
+      type: object
+      required: [id, title, artist, version, note, confidence, meets_request, file_name, format, kbps, duration_secs, size_bytes, sources, available_now, download]
+      properties:
+        id: { type: integer, description: Within its search. }
+        title: { type: string }
+        artist: { type: [string, "null"] }
+        version: { type: [string, "null"] }
+        note: { type: [string, "null"], description: Something to know before choosing it. }
+        confidence:
+          type: [string, "null"]
+          enum: [high, medium, low, null]
+          description: That it is what was asked for. Null in mode `words`.
+        meets_request: { type: boolean, description: It has the quality and format asked for. }
+        file_name: { type: string }
+        format: { type: string }
+        kbps: { type: [integer, "null"] }
+        duration_secs: { type: [integer, "null"] }
+        size_bytes: { type: integer, format: int64 }
+        sources: { type: integer, description: How many users have it. }
+        available_now: { type: boolean, description: One of them can send it right away. }
+        download:
+          description: State of its latest download from this search. Null if never chosen.
+          oneOf:
+            - $ref: "#/components/schemas/JobStatus"
+            - type: "null"
 
     YoutubePlaylistSummary:
       type: object
@@ -1605,7 +1836,7 @@ components:
     # --- jobs
     JobKind:
       type: string
-      enum: [analysis, yt_dlp_ingest]
+      enum: [analysis, yt_dlp_ingest, soulseek_search, soulseek_download]
 
     JobStatus:
       type: string

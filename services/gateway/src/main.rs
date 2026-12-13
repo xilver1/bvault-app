@@ -7,6 +7,7 @@ mod config;
 mod error;
 mod routes;
 mod sessions;
+mod soulseek;
 mod state;
 #[cfg(test)]
 mod tests;

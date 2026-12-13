@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-use bvault_jobs::{AnalysisJob, Job, JobKind, JobStatus, YtDlpIngestJob};
+use bvault_jobs::{AnalysisJob, Job, JobKind, JobStatus, SoulseekDownloadJob, YtDlpIngestJob};
 use bvault_meta::{Playlist, Session, Track};
 use bvault_store::{ArtifactStore, RawStore};
 
 use crate::error::{ApiResult, GatewayError};
 use crate::state::AppState;
-use crate::{audio, sessions, youtube};
+use crate::{audio, sessions, soulseek, youtube};
 
 /// Audio uploads are large (lossless DJ files, not just mp3), so the upload
 /// route opts out of axum's 2 MiB default. Other routes keep the small default.
@@ -66,6 +66,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ingest/ytdlp", get(list_ytdlp).post(ingest_ytdlp))
         .route("/ingest/ytdlp/batch", post(youtube::ingest_batch))
         .route("/ingest/ytdlp/completed", get(completed_ytdlp))
+        .route("/downloads", get(list_downloads))
+        .route("/downloads/{id}/retry", post(retry_download))
+        .route(
+            "/soulseek/searches",
+            get(soulseek::list_searches).post(soulseek::start_search),
+        )
+        .route("/soulseek/searches/{id}", get(soulseek::get_search))
+        .route(
+            "/soulseek/searches/{id}/downloads",
+            post(soulseek::download),
+        )
         .route("/search", get(youtube::search))
         .route("/ytdlp/playlist", get(youtube::playlist))
         .route("/ytdlp/my-playlists", get(youtube::my_playlists))
@@ -1123,7 +1134,9 @@ struct DownloadsQuery {
 #[derive(Serialize)]
 struct DownloadView {
     job_id: i64,
-    url: String,
+    source: &'static str,
+    /// For the sources that have one.
+    url: Option<String>,
     /// As named by whoever asked for it; `track` has the real one.
     title: Option<String>,
     status: JobStatus,
@@ -1148,12 +1161,32 @@ async fn list_ytdlp(
     State(st): State<AppState>,
     Query(query): Query<DownloadsQuery>,
 ) -> ApiResult<Json<Vec<DownloadView>>> {
-    if query.limit < 1 {
+    downloads(&st, &user, &[JobKind::YtDlpIngest], query.limit).await
+}
+
+const DOWNLOADS: [JobKind; 2] = [JobKind::YtDlpIngest, JobKind::SoulseekDownload];
+
+/// The user's downloads from every source.
+async fn list_downloads(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Query(query): Query<DownloadsQuery>,
+) -> ApiResult<Json<Vec<DownloadView>>> {
+    downloads(&st, &user, &DOWNLOADS, query.limit).await
+}
+
+async fn downloads(
+    st: &AppState,
+    user: &AuthUser,
+    kinds: &[JobKind],
+    limit: i64,
+) -> ApiResult<Json<Vec<DownloadView>>> {
+    if limit < 1 {
         return Err(GatewayError::BadRequest("limit must be positive".into()));
     }
     let jobs = st
         .queue
-        .recent_of_user(JobKind::YtDlpIngest, &user.id.to_string(), query.limit)
+        .recent_of_user(kinds, &user.id.to_string(), limit)
         .await?;
 
     let ids: Vec<i64> = jobs.iter().map(|j| j.id).collect();
@@ -1170,7 +1203,7 @@ async fn list_ytdlp(
         .filter_map(|j| produced_hash(j).map(str::to_string))
         .collect();
     let tracks = st.meta.tracks_by_hash(user.id, &hashes).await?;
-    let tracks: HashMap<String, TrackView> = track_views(&st, tracks)
+    let tracks: HashMap<String, TrackView> = track_views(st, tracks)
         .await?
         .into_iter()
         .map(|t| (t.hash.clone(), t))
@@ -1179,13 +1212,18 @@ async fn list_ytdlp(
     let downloads = jobs
         .into_iter()
         .map(|job| {
-            let payload: YtDlpIngestJob = job
-                .payload_as()
-                .map_err(|e| GatewayError::Internal(format!("job {}: {e}", job.id)))?;
+            let (source, url, title) = if job.kind == JobKind::SoulseekDownload {
+                let asked: SoulseekDownloadJob = payload_of(&job)?;
+                ("soulseek", None, Some(asked.track.display_title()))
+            } else {
+                let asked: YtDlpIngestJob = payload_of(&job)?;
+                ("youtube", Some(asked.url), asked.title)
+            };
             Ok(DownloadView {
                 job_id: job.id,
-                url: payload.url,
-                title: payload.title,
+                source,
+                url,
+                title,
                 status: job.status,
                 // Two URLs may have led to the same audio, hence the clone.
                 track: produced_hash(&job).and_then(|h| tracks.get(h).cloned()),
@@ -1199,7 +1237,44 @@ async fn list_ytdlp(
     Ok(Json(downloads))
 }
 
-/// Content hash of the track a succeeded yt-dlp job left in the library.
+/// Ask again for what a failed download was after, for the same playlists.
+async fn retry_download(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<YtDlpIngestResponse>> {
+    let job = st
+        .queue
+        .get(id)
+        .await?
+        .filter(|job| DOWNLOADS.contains(&job.kind) && job_owned_by(job, &user))
+        .ok_or(GatewayError::NotFound)?;
+    if job.status != JobStatus::Dead {
+        return Err(GatewayError::BadRequest(
+            "only a failed download can be retried".into(),
+        ));
+    }
+    let playlists: Vec<Uuid> = st
+        .meta
+        .job_playlists(user.id, &[id])
+        .await?
+        .into_iter()
+        .map(|(_, playlist, _)| playlist)
+        .collect();
+    let job_id = st
+        .queue
+        .enqueue(job.kind, &job.dedup_key, &job.payload.0, job.max_attempts)
+        .await?;
+    if !playlists.is_empty() {
+        youtube::file_when_done(&st, user.id, job_id, &playlists).await?;
+    }
+    Ok(Json(YtDlpIngestResponse {
+        job_id,
+        status: "accepted".into(),
+    }))
+}
+
+/// Content hash of the track a succeeded download left in the library.
 pub(crate) fn produced_hash(job: &Job) -> Option<&str> {
     job.result.as_ref()?.0.get("hash")?.as_str()
 }
@@ -1281,7 +1356,7 @@ async fn report_job(
             None => st.queue.complete(id).await?,
         }
     } else {
-        let error = r.error.as_deref().unwrap_or("yt-dlp ingest failed");
+        let error = r.error.as_deref().unwrap_or("download failed");
         st.queue.mark_dead(id, error).await?;
         if youtube::rejects_cookies(error) {
             st.meta.mark_youtube_cookies(user.id, true).await?;
@@ -1290,7 +1365,12 @@ async fn report_job(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn job_owned_by(job: &Job, user: &AuthUser) -> bool {
+pub(crate) fn payload_of<T: for<'de> Deserialize<'de>>(job: &Job) -> ApiResult<T> {
+    job.payload_as()
+        .map_err(|e| GatewayError::Internal(format!("job {}: {e}", job.id)))
+}
+
+pub(crate) fn job_owned_by(job: &Job, user: &AuthUser) -> bool {
     job.payload.0.get("user_id").and_then(|v| v.as_str()) == Some(user.id.to_string().as_str())
 }
 

@@ -1,0 +1,23 @@
+name: Build soulseek-ingest image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "services/soulseek-ingest/**"
+      - "crates/bvault-analysis/**"
+      - "crates/bvault-core/**"
+      - "crates/bvault-jobs/**"
+      - "crates/bvault-telemetry/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-image.yaml
+    with:
+      service: soulseek-ingest

@@ -16,6 +16,10 @@ pub enum JobKind {
     /// Fetch+transcode one URL via the Python yt-dlp service. The row exists
     /// only so the CLI can poll terminal state; the work runs out-of-band.
     YtDlpIngest,
+    /// Find what a user describes on Soulseek. Nothing is downloaded.
+    SoulseekSearch,
+    /// Download one track from whoever has it, and check it is what it claims.
+    SoulseekDownload,
 }
 
 impl JobKind {
@@ -26,6 +30,8 @@ impl JobKind {
         match self {
             JobKind::Analysis => "analysis",
             JobKind::YtDlpIngest => "yt_dlp_ingest",
+            JobKind::SoulseekSearch => "soulseek_search",
+            JobKind::SoulseekDownload => "soulseek_download",
         }
     }
 }

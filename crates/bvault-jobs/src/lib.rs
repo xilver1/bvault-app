@@ -13,9 +13,14 @@
 
 mod model;
 mod queue;
+mod soulseek;
 
 pub use model::{AnalysisJob, Job, JobKind, JobStatus, YtDlpIngestJob};
 pub use queue::Queue;
+pub use soulseek::{
+    Confidence, FoundTrack, SearchMode, SearchStep, SoulseekDownloadJob, SoulseekFile,
+    SoulseekSearchJob, SoulseekSearchResult,
+};
 
 use thiserror::Error;
 
