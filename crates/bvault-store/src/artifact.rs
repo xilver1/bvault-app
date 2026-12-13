@@ -21,6 +21,14 @@ use crate::{Error, Result};
 
 const MARKER: &str = ".complete";
 
+/// Which analyzer is in use. Raise it when the analyses it made before are wrong and
+/// worth redoing: whoever asks for a track again gets it analyzed again.
+///
+/// - 2: waveforms cover the whole track. Before, they stopped after 12.5 M samples.
+/// - 3: waveforms and beat grids like rekordbox's. Before, the grid drifted away from
+///   the beat along the track, and the detail waveform had no colour.
+pub const REVISION: u32 = 3;
+
 /// Handle to the analysis store. `root` comes from config; artifact locations
 /// are derived from the hash, so nothing anywhere records them.
 #[derive(Clone)]
@@ -54,12 +62,17 @@ impl ArtifactStore {
         Some(marker.trim().parse().unwrap_or(1))
     }
 
+    /// Is there a bundle for `hash`, and from the analyzer in use?
+    pub fn is_current(&self, hash: &str) -> bool {
+        self.revision(hash).is_some_and(|have| have >= REVISION)
+    }
+
     /// Write a bundle of `(name, bytes)` artifacts for `hash` — atomic by marker
-    /// and idempotent: if the bundle already exists, at this revision or a later
-    /// one, this is a no-op, because analysis is deterministic. An older bundle
-    /// is replaced file by file, so it stays readable throughout.
-    pub fn put(&self, hash: &str, revision: u32, files: &[(&str, &[u8])]) -> Result<()> {
-        if self.revision(hash).is_some_and(|have| have >= revision) {
+    /// and idempotent: if there is a current bundle already this is a no-op, because
+    /// analysis is deterministic. An older bundle is replaced file by file, so it
+    /// stays readable throughout.
+    pub fn put(&self, hash: &str, files: &[(&str, &[u8])]) -> Result<()> {
+        if self.is_current(hash) {
             debug!(hash, "artifact bundle already present; skipping write");
             return Ok(());
         }
@@ -73,7 +86,7 @@ impl ArtifactStore {
         }
 
         // Marker last — its presence means "complete".
-        write_durably(&dir, MARKER, revision.to_string().as_bytes())?;
+        write_durably(&dir, MARKER, REVISION.to_string().as_bytes())?;
         debug!(hash, artifacts = files.len(), "wrote artifact bundle");
         Ok(())
     }
@@ -130,7 +143,6 @@ mod tests {
         store
             .put(
                 hash,
-                1,
                 &[("analysis.json", b"{}"), ("ANLZ0000.DAT", b"\x00\x01")],
             )
             .unwrap();
@@ -147,29 +159,31 @@ mod tests {
     fn put_is_idempotent() {
         let tmp = TempDir::new().unwrap();
         let store = ArtifactStore::new(tmp.path());
-        store.put("ff00", 1, &[("a", b"1")]).unwrap();
+        store.put("ff00", &[("a", b"1")]).unwrap();
         // A second put with different bytes is a no-op: the bundle already exists.
-        store.put("ff00", 1, &[("a", b"2")]).unwrap();
+        store.put("ff00", &[("a", b"2")]).unwrap();
         assert_eq!(store.get("ff00", "a").unwrap(), b"1");
     }
 
     #[test]
-    fn a_newer_revision_replaces_an_older_one_only() {
+    fn what_an_older_analyzer_made_is_replaced() {
         let dir = TempDir::new().unwrap();
         let store = ArtifactStore::new(dir.path());
         assert_eq!(store.revision("aabb"), None);
-        store.put("aabb", 1, &[("analysis.json", b"old")]).unwrap();
-        // As written before there were revisions.
-        fs::write(store.bundle_dir("aabb").join(MARKER), b"").unwrap();
-        assert_eq!(store.revision("aabb"), Some(1));
+        assert!(!store.is_current("aabb"));
 
-        store.put("aabb", 1, &[("analysis.json", b"same")]).unwrap();
-        assert_eq!(store.get("aabb", "analysis.json").unwrap(), b"old");
-        store.put("aabb", 2, &[("analysis.json", b"new")]).unwrap();
-        assert_eq!(store.get("aabb", "analysis.json").unwrap(), b"new");
-        assert_eq!(store.revision("aabb"), Some(2));
-        store.put("aabb", 1, &[("analysis.json", b"late")]).unwrap();
-        assert_eq!(store.get("aabb", "analysis.json").unwrap(), b"new");
-        assert_eq!(store.list("aabb").unwrap(), ["analysis.json"]);
+        // The second, and as written before there were revisions.
+        for (marker, revision) in [(&b"2"[..], 2), (b"", 1)] {
+            store.put("aabb", &[("analysis.json", b"old")]).unwrap();
+            fs::write(store.bundle_dir("aabb").join(MARKER), marker).unwrap();
+            assert_eq!(store.revision("aabb"), Some(revision));
+            assert!(store.exists("aabb") && !store.is_current("aabb"));
+
+            store.put("aabb", &[("analysis.json", b"new")]).unwrap();
+            assert!(store.is_current("aabb"));
+            assert_eq!(store.get("aabb", "analysis.json").unwrap(), b"new");
+            assert_eq!(store.list("aabb").unwrap(), ["analysis.json"]);
+            fs::remove_dir_all(store.bundle_dir("aabb")).unwrap();
+        }
     }
 }

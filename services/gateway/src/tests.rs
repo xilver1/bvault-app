@@ -20,7 +20,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use bvault_jobs::{JobKind, Queue};
+use bvault_jobs::{JobKind, JobStatus, Queue};
 use bvault_meta::Meta;
 use bvault_store::{ArtifactStore, RawStore};
 
@@ -84,6 +84,15 @@ impl Server {
             .upsert_track(user, hash, &location, Some(title), None)
             .await
             .unwrap();
+    }
+
+    /// How many analyses are waiting for a worker.
+    async fn analyses_requested(&self) -> i64 {
+        let counts = self.state.queue.counts(JobKind::Analysis).await.unwrap();
+        counts
+            .into_iter()
+            .find(|(status, _)| *status == JobStatus::Pending)
+            .map_or(0, |(_, count)| count)
     }
 
     /// Enqueue an analysis job and leave it in `status`.
@@ -231,7 +240,6 @@ async fn analysis_status_reflects_store_and_queue(pool: PgPool) {
         .artifacts
         .put(
             "aa06",
-            1,
             &[("analysis.json", analysis.to_string().as_bytes())],
         )
         .unwrap();
@@ -674,7 +682,7 @@ async fn a_waveform_exists_once_analyzed(pool: PgPool) {
     let bytes = analysis.to_string();
     s.state
         .artifacts
-        .put("aa11", 1, &[("analysis.json", bytes.as_bytes())])
+        .put("aa11", &[("analysis.json", bytes.as_bytes())])
         .unwrap();
     let (status, waveform) = s.get(user, path).await;
     assert_eq!(status, StatusCode::OK);
@@ -684,6 +692,52 @@ async fn a_waveform_exists_once_analyzed(pool: PgPool) {
 
     let stranger = s.user("other").await;
     assert_eq!(s.get(stranger, path).await.0, StatusCode::NOT_FOUND);
+}
+
+/// Downloading a track again used to keep whatever analysis it had, however wrong.
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_track_sent_again_gets_the_analyzer_in_use(pool: PgPool) {
+    let s = Server::new(pool);
+    let user = s.user("dj").await;
+    let upload = || async {
+        let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"One.mp3\"\r\n\r\nsound\r\n--b--\r\n";
+        let request = Request::post("/ingest/upload")
+            .header("x-internal-key", KEY)
+            .header("x-user-id", user.to_string())
+            .header("content-type", "multipart/form-data; boundary=b")
+            .body(Body::from(body))
+            .unwrap();
+        let response = s.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let track: Value = serde_json::from_slice(&bytes).unwrap();
+        track["hash"].as_str().unwrap().to_string()
+    };
+    let hash = upload().await;
+    assert_eq!(s.analyses_requested().await, 1);
+    sqlx::query("update jobs set status = 'succeeded'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    s.state
+        .artifacts
+        .put(&hash, &[("analysis.json", b"{}")])
+        .unwrap();
+    upload().await;
+    assert_eq!(s.analyses_requested().await, 0);
+
+    // As the previous analyzer left it.
+    let marker = s._stores.path().join("artifacts").join(&hash[0..2]);
+    let marker = marker.join(&hash[2..4]).join(&hash).join(".complete");
+    std::fs::write(marker, "2").unwrap();
+    upload().await;
+    assert_eq!(s.analyses_requested().await, 1);
+    // Meanwhile there is something to see.
+    assert_eq!(
+        s.get(user, "/tracks").await.1[0]["analysis_status"],
+        "analyzed"
+    );
 }
 
 // ---- sessions (M3) ----------------------------------------------------------------
@@ -831,6 +885,8 @@ async fn a_batch_downloads_only_what_is_missing(pool: PgPool) {
     let (status, answer) = s.call(user, "POST", path, Some(body.clone())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(answer, json!({"queued": 2, "reused": 1, "unknown": 1}));
+    // The known one has no analysis from the analyzer in use.
+    assert_eq!(s.analyses_requested().await, 1);
 
     let members = format!("/playlists/{set}/tracks");
     assert_eq!(column(&s.get(user, &members).await.1, "hash"), ["aa11"]);

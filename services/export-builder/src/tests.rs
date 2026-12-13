@@ -94,7 +94,7 @@ impl Server {
         if analyzed {
             let json = serde_json::to_vec(&analysis(hash)).unwrap();
             let files: [(&str, &[u8]); 1] = [("analysis.json", &json)];
-            self.state.artifacts.put(hash, 2, &files).unwrap();
+            self.state.artifacts.put(hash, &files).unwrap();
         }
     }
 
@@ -433,7 +433,7 @@ async fn a_failed_background_export_says_so(pool: PgPool) {
     let ana = server.user("ana").await;
     server.track(&ana, A, false).await;
     let files: [(&str, &[u8]); 1] = [("analysis.json", b"broken")];
-    server.state.artifacts.put(A, 2, &files).unwrap();
+    server.state.artifacts.put(A, &files).unwrap();
 
     let body = json!({"playlists": [{"name": "One", "hashes": [A]}], "background": true});
     let (_, accepted) = server.export(&ana, &body).await;

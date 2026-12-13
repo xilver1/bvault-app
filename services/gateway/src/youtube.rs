@@ -17,7 +17,7 @@ use bvault_jobs::{JobKind, JobStatus, YtDlpIngestJob};
 use bvault_meta::SearchResult;
 
 use crate::error::{ApiResult, GatewayError};
-use crate::routes::{produced_hash, AuthUser, InternalAuth};
+use crate::routes::{produced_hash, request_analysis, AuthUser, InternalAuth};
 use crate::state::AppState;
 
 // ---- questions for yt-dlp-ingest -------------------------------------------
@@ -217,7 +217,7 @@ pub async fn ingest_batch(
         .collect();
     // Downloaded, but deleted from the library since: worth downloading again.
     let owned = st.meta.tracks_by_hash(user.id, &hashes).await?;
-    let owned = |hash: &str| owned.iter().any(|track| track.hash == hash);
+    let owned = |hash: &str| owned.iter().find(|track| track.hash == hash);
 
     let mut response = BatchResponse::default();
     for video in req.videos {
@@ -230,8 +230,12 @@ pub async fn ingest_batch(
                 response.unknown += 1;
                 continue;
             }
-            Some((id, Some(hash))) if owned(hash) => {
+            Some((id, Some(hash))) if owned(hash).is_some() => {
                 response.reused += 1;
+                if let Some(track) = owned(hash) {
+                    // It may have been analyzed when the analyzer was worse.
+                    request_analysis(&st, hash, &track.raw_location, track.title.clone()).await?;
+                }
                 id
             }
             _ => {

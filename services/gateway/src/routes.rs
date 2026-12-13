@@ -445,6 +445,33 @@ async fn lookup_tracks(
     Ok(Json(track_views(&st, tracks).await?))
 }
 
+/// Queue the analysis of a track, unless it has one from the analyzer in use. True if
+/// it was needed. The old one, if any, stays in use until then.
+pub async fn request_analysis(
+    st: &AppState,
+    hash: &str,
+    raw_location: &str,
+    fallback_title: Option<String>,
+) -> ApiResult<bool> {
+    if st.artifacts.is_current(hash) {
+        return Ok(false);
+    }
+    let payload = AnalysisJob {
+        hash: hash.to_string(),
+        raw_location: raw_location.to_string(),
+        fallback_title,
+    };
+    st.queue
+        .enqueue(
+            JobKind::Analysis,
+            hash,
+            &payload,
+            st.config.analysis_max_attempts,
+        )
+        .await?;
+    Ok(true)
+}
+
 /// Enrich library rows with what the artifact store and the job queue know.
 /// Costs one query and one trip to the blocking pool however many tracks there are.
 async fn track_views(st: &AppState, tracks: Vec<Track>) -> ApiResult<Vec<TrackView>> {
@@ -699,23 +726,9 @@ async fn analyze(
 
     let mut enqueued = 0usize;
     for (hash, raw_location) in tracks {
-        if st.artifacts.exists(&hash) {
-            continue;
+        if request_analysis(&st, &hash, &raw_location, None).await? {
+            enqueued += 1;
         }
-        let payload = AnalysisJob {
-            hash: hash.clone(),
-            raw_location,
-            fallback_title: None,
-        };
-        st.queue
-            .enqueue(
-                JobKind::Analysis,
-                &hash,
-                &payload,
-                st.config.analysis_max_attempts,
-            )
-            .await?;
-        enqueued += 1;
     }
 
     Ok(Json(AnalyzeResponse {
@@ -877,22 +890,7 @@ async fn ingest_upload(
         )
         .await?;
 
-    if !st.artifacts.exists(&hash) {
-        let payload = AnalysisJob {
-            hash: hash.clone(),
-            raw_location: raw_location.clone(),
-            fallback_title: final_title.clone(),
-        };
-        let _ = st
-            .queue
-            .enqueue(
-                JobKind::Analysis,
-                &hash,
-                &payload,
-                st.config.analysis_max_attempts,
-            )
-            .await;
-    }
+    let _ = request_analysis(&st, &hash, &raw_location, final_title.clone()).await;
 
     Ok(Json(IngestResult {
         hash,
@@ -1040,22 +1038,7 @@ async fn ingest_gdrive(
                 .upsert_track(user.id, &hash, &raw_location, title.as_deref(), None)
                 .await;
 
-            if !st.artifacts.exists(&hash) {
-                let payload = AnalysisJob {
-                    hash: hash.clone(),
-                    raw_location: raw_location.clone(),
-                    fallback_title: title.clone(),
-                };
-                let _ = st
-                    .queue
-                    .enqueue(
-                        JobKind::Analysis,
-                        &hash,
-                        &payload,
-                        st.config.analysis_max_attempts,
-                    )
-                    .await;
-            }
+            let _ = request_analysis(&st, &hash, &raw_location, title.clone()).await;
 
             imported.push(IngestResult {
                 hash,

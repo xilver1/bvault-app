@@ -147,12 +147,8 @@ impl Worker {
     fn analyze(&self, payload: &AnalysisJob) -> Result<()> {
         // A reclaimed or duplicate job whose output already exists is a no-op.
         // Unless a better analyzer has come since: then it is done again.
-        if let Some(revision) = self.artifacts.revision(&payload.hash) {
-            let bytes = self.artifacts.get(&payload.hash, "analysis.json")?;
-            let made: Analyzed = serde_json::from_slice(&bytes).context("reading analysis")?;
-            if bvault_analysis::is_current(revision, made.duration_secs, made.sample_rate) {
-                return Ok(());
-            }
+        if self.artifacts.is_current(&payload.hash) {
+            return Ok(());
         }
 
         // The hex hash is identity; parse it back to the u64 the analyzer records
@@ -181,18 +177,8 @@ impl Worker {
         // /Contents path baked into ANLZ's PPTH tag), so they're not produced
         // here.
         let json = serde_json::to_vec(&analysis).context("serializing analysis")?;
-        self.artifacts.put(
-            &payload.hash,
-            bvault_analysis::REVISION,
-            &[("analysis.json", &json)],
-        )?;
+        self.artifacts
+            .put(&payload.hash, &[("analysis.json", &json)])?;
         Ok(())
     }
-}
-
-/// The part of a stored analysis that tells whether it is still good.
-#[derive(serde::Deserialize)]
-struct Analyzed {
-    duration_secs: f64,
-    sample_rate: u32,
 }

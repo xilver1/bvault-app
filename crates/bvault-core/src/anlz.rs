@@ -309,8 +309,10 @@ fn generate_pwv3_section(detail: &WaveformDetail) -> Vec<u8> {
     buffer.extend_from_slice(&0x0096_0000u32.to_be_bytes());
 
     for entry in &detail.entries {
-        let whiteness =
-            (((entry.red as u16 + entry.green as u16 + entry.blue as u16) / 3) as u8).min(7);
+        // White where there are hardly any lows: the colour's bands, weighed back.
+        let (low, mid, high) = entry.bands();
+        let lows = low / (low + mid + high).max(1e-6);
+        let whiteness = ((1.0 - lows).powi(2) * 8.0).round().min(7.0) as u8;
         let height = entry.height & 0x1F;
         buffer.push((whiteness << 5) | height);
     }
@@ -333,10 +335,10 @@ fn generate_pwv6_section(color_preview: &WaveformColorPreview) -> Vec<u8> {
     for i in 0..1200 {
         if i < color_preview.columns.len() {
             let c = &color_preview.columns[i];
-            // low / mid / high bands
-            buffer.push(c.blue & 0x7F);
-            buffer.push(c.red & 0x7F);
-            buffer.push(c.green & 0x7F);
+            // low / mid / high bands, each drawn smaller than in PWV4
+            buffer.push(c.red / 3);
+            buffer.push((c.green as u16 * 7 / 10) as u8);
+            buffer.push((c.blue2 as u16 * 17 / 20) as u8);
         } else {
             buffer.extend_from_slice(&[0u8; 3]);
         }
@@ -360,13 +362,13 @@ fn generate_pwv7_section(detail: &WaveformDetail) -> Vec<u8> {
     buffer.extend_from_slice(&0x0096_0000u32.to_be_bytes());
 
     for e in &detail.entries {
-        // Scale each 3-bit band by the 5-bit height into the observed 0..~127 range.
-        let scale = |ch: u8| -> u8 {
-            ((ch as u32 & 0x07) * (e.height as u32 & 0x1F) * 127 / (7 * 31)).min(127) as u8
-        };
-        buffer.push(scale(e.red)); // low
-        buffer.push(scale(e.green)); // mid
-        buffer.push(scale(e.blue)); // high
+        // The height is the power of the peak, which is about that of the loudest band.
+        let peak = (e.height as f32 / 31.0).sqrt();
+        let (low, mid, high) = e.bands();
+        let loudest = low.max(mid).max(high).max(1e-6);
+        for band in [low, mid, high] {
+            buffer.push((band / loudest * peak * 120.0) as u8);
+        }
     }
     buffer
 }

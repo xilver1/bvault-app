@@ -226,6 +226,14 @@ impl BeatGrid {
         }
     }
 
+    /// The same beats, the first of them being this one (1 to 4) of its bar.
+    pub fn starting_at(mut self, first_in_bar: u8) -> Self {
+        for (i, beat) in self.beats.iter_mut().enumerate() {
+            beat.beat_number = ((i + usize::from(first_in_bar) - 1) % 4) as u8 + 1;
+        }
+        self
+    }
+
     /// Number of beats
     pub fn len(&self) -> usize {
         self.beats.len()
@@ -253,7 +261,6 @@ pub enum CueType {
     /// Loop point
     Loop = 5,
 }
-
 
 /// Hot cue color palette (63 colors supported by CDJs)
 /// Common colors: Green=0x00, Cyan=0x09, Orange=0x22, Red=0x2A, Purple=0x3E
@@ -375,7 +382,7 @@ pub struct WaveformColorPreview {
 pub struct WaveformColorPreviewColumn {
     /// Height value (7 bits, 0-127)
     pub height: u8,
-    /// Luminance boost factor (0-127)
+    /// Luminance: the only column of eight bits (0-255)
     pub luminance: u8,
     /// Blue intensity (bass, 7 bits)
     pub blue: u8,
@@ -392,7 +399,7 @@ impl WaveformColorPreviewColumn {
     pub fn to_bytes(&self) -> [u8; 6] {
         [
             self.height & 0x7F,
-            self.luminance & 0x7F,
+            self.luminance,
             self.blue & 0x7F,
             self.red & 0x7F,
             self.green & 0x7F,
@@ -404,7 +411,7 @@ impl WaveformColorPreviewColumn {
     pub fn from_bytes(bytes: [u8; 6]) -> Self {
         Self {
             height: bytes[0] & 0x7F,
-            luminance: bytes[1] & 0x7F,
+            luminance: bytes[1],
             blue: bytes[2] & 0x7F,
             red: bytes[3] & 0x7F,
             green: bytes[4] & 0x7F,
@@ -470,6 +477,16 @@ pub struct WaveformColorEntry {
 }
 
 impl WaveformColorEntry {
+    /// Lows, mids and highs relative to each other. The colour gives the mids half the
+    /// weight of the lows, and the highs one and a half times as much.
+    pub fn bands(&self) -> (f32, f32, f32) {
+        (
+            self.red as f32,
+            self.green as f32 / 0.5,
+            self.blue as f32 / 1.5,
+        )
+    }
+
     /// Encode to PWV5 2-byte format (big-endian for ANLZ)
     /// Bits 15-13: red, 12-10: green, 9-7: blue, 6-2: height, 1-0: unused
     pub fn to_bytes(&self) -> [u8; 2] {

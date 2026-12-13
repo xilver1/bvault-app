@@ -33,7 +33,7 @@ impl Stores {
         for letter in letters.chars() {
             let bytes = serde_json::to_vec(&analysis(letter)).unwrap();
             artifacts
-                .put(&hash(letter), 2, &[("analysis.json", &bytes)])
+                .put(&hash(letter), &[("analysis.json", &bytes)])
                 .unwrap();
             raw.write(&hash(letter), "mp3", &[letter as u8; 10])
                 .unwrap();
