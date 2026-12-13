@@ -339,6 +339,29 @@ async fn invalid_paging_is_a_client_error(pool: PgPool) {
 
 #[sqlx::test]
 #[ignore = "needs Postgres (DATABASE_URL)"]
+async fn lookup_only_knows_the_tracks_of_whoever_asks(pool: PgPool) {
+    let s = Server::new(pool);
+    let (user, other) = (s.user("dj").await, s.user("other").await);
+    s.track(user, "bb01", "Mine").await;
+    s.track(user, "bb02", "Not asked for").await;
+    s.track(other, "bb03", "Theirs").await;
+
+    let ask = |hashes: Value| {
+        let body = json!({ "hashes": hashes });
+        s.call(user, "POST", "/tracks/lookup", Some(body))
+    };
+    let (status, found) = ask(json!(["bb01", "bb03", "ffff", "bb01"])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(column(&found, "title"), ["Mine"]);
+    assert_eq!(found[0]["format"], "mp3");
+
+    assert_eq!(ask(json!([])).await, (StatusCode::OK, json!([])));
+    let (status, _) = ask(json!(vec!["bb01"; 5_001])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
 async fn playlist_tracks_come_in_the_order_they_were_added(pool: PgPool) {
     let s = Server::new(pool);
     let user = s.user("dj").await;

@@ -300,8 +300,7 @@ paths:
       tags: [tracks]
       operationId: lookupTracks
       summary: Resolve a set of hashes to track metadata (only those in the user's library)
-      description: Used to label the files already present on a USB stick.
-      x-bvault-status: proposed
+      description: Used to name the tracks of a USB stick, which a client knows only by hash.
       requestBody:
         required: true
         content:
@@ -316,12 +315,13 @@ paths:
                   items: { $ref: "#/components/schemas/Hash" }
       responses:
         "200":
-          description: Known tracks. Unknown or foreign hashes are omitted.
+          description: Known tracks, in no particular order. Unknown or foreign hashes are omitted.
           content:
             application/json:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/TrackView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
   /tracks/{hash}:

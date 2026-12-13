@@ -40,6 +40,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/sessions", get(sessions::list))
         .route("/auth/sessions/{id}", delete(sessions::revoke))
         .route("/tracks", get(list_tracks).post(register_track))
+        .route("/tracks/lookup", post(lookup_tracks))
         .route("/tracks/{hash}/raw", get(audio::raw))
         .route("/tracks/{hash}/waveform", get(audio::waveform))
         .route("/playlists", get(list_playlists).post(create_playlist))
@@ -418,6 +419,29 @@ async fn list_tracks(
     }
     let q = p.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let tracks = st.meta.list_tracks(user.id, p.limit, p.offset, q).await?;
+    Ok(Json(track_views(&st, tracks).await?))
+}
+
+#[derive(Deserialize)]
+struct LookupRequest {
+    hashes: Vec<String>,
+}
+
+const MAX_LOOKUP: usize = 5_000;
+
+/// What a client knows only by hash, such as the files on a USB stick. Hashes
+/// that aren't in the user's library are left out, whoever else may have them.
+async fn lookup_tracks(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Json(req): Json<LookupRequest>,
+) -> ApiResult<Json<Vec<TrackView>>> {
+    if req.hashes.len() > MAX_LOOKUP {
+        return Err(GatewayError::BadRequest(format!(
+            "at most {MAX_LOOKUP} hashes"
+        )));
+    }
+    let tracks = st.meta.tracks_by_hash(user.id, &req.hashes).await?;
     Ok(Json(track_views(&st, tracks).await?))
 }
 
