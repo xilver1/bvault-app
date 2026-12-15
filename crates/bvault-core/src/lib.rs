@@ -38,8 +38,8 @@ pub use mp3::{android_lag_ms, Mp3Header};
 pub use pdb::PdbBuilder;
 pub use reader::{read_pdb, PdbContent, PdbPlaylist, PdbTrack};
 pub use track::{
-    Beat, BeatGrid, CuePoint, CueType, FileType, HotCueColor, Key, TrackAnalysis, Waveform,
-    WaveformColorEntry, WaveformColorPreview, WaveformColorPreviewColumn, WaveformColumn,
+    Beat, BeatGrid, CuePoint, CueType, FileType, HotCueColor, Key, Quality, Sound, TrackAnalysis,
+    Waveform, WaveformColorEntry, WaveformColorPreview, WaveformColorPreviewColumn, WaveformColumn,
     WaveformDetail, WaveformPreview,
 };
 

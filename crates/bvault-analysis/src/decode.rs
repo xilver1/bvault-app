@@ -23,6 +23,70 @@ pub struct AudioInfo {
     pub bitrate: u32,
     pub file_type: FileType,
     pub metadata: Metadata,
+    pub pcm: PcmStats,
+}
+
+/// What the samples themselves show, channel by channel, before they are mixed down.
+#[derive(Debug, Default, Clone)]
+pub struct PcmStats {
+    /// Bits of the integer samples' container: 16, 24 or 32. None for floats.
+    container_bits: Option<u32>,
+    /// Every bit any integer sample ever had set.
+    used: u32,
+    /// Energy of the difference between left and right, and of both.
+    side: f64,
+    both: f64,
+    /// Runs of three or more samples held flat at full scale.
+    pub clipped: u32,
+    run: [u32; 2],
+    last: [f32; 2],
+}
+
+impl PcmStats {
+    /// The bits the sound uses, when fewer than the file's `bits`: 16-bit sound
+    /// padded with zeros to 24. Dither added on the way hides it.
+    pub fn real_bits(&self, bits: u16) -> Option<u16> {
+        let container = self.container_bits?;
+        if self.used == 0 {
+            return None;
+        }
+        let real = container.saturating_sub(self.used.trailing_zeros()) as u16;
+        (real < bits).then_some(real)
+    }
+
+    /// Left and right the same: mono passed off as stereo.
+    pub fn fake_stereo(&self) -> bool {
+        self.both > 0.0 && self.side <= self.both * 1e-8
+    }
+
+    fn integer(&mut self, container: u32, sample: i32) {
+        self.container_bits = Some(container);
+        self.used |= sample as u32;
+    }
+
+    /// `frame` holds one sample a channel, scaled to ±1. Clipping is only looked for
+    /// in integer samples: lossy decoders flatten whatever goes past full scale.
+    fn frame(&mut self, frame: &[f32], integer: bool) {
+        if let [left, right, ..] = frame {
+            let (l, r) = (*left as f64, *right as f64);
+            self.side += (l - r) * (l - r);
+            self.both += l * l + r * r;
+        }
+        for ((run, last), x) in self.run.iter_mut().zip(&mut self.last).zip(frame) {
+            // Held flat, not merely loud: decoders of lossy files go past full scale
+            // where the wave itself was never cut.
+            let flat = integer && x.abs() >= 0.9999 && (x - *last).abs() < 1e-6;
+            *last = *x;
+            if flat {
+                *run += 1;
+                if *run == 2 {
+                    self.clipped += 1;
+                }
+            } else {
+                *run = 0;
+            }
+        }
+    }
 }
 
 /// Tag metadata read from the stream. Every field is optional: absence is the
@@ -105,6 +169,7 @@ pub fn decode(
     let metadata = read_metadata(&mut format);
 
     let mut chunk: Vec<f32> = Vec::new();
+    let mut pcm = PcmStats::default();
     let mut total_samples = 0u64;
     let silence = header.map_or(0, |header| header.silence(sample_rate)) as usize;
     if silence > 0 {
@@ -141,7 +206,7 @@ pub fn decode(
         };
         total_samples += decoded.frames() as u64;
         chunk.clear();
-        append_mono_f32(&decoded, &mut chunk);
+        append_mono_f32(&decoded, &mut chunk, &mut pcm);
         on_samples(&chunk, sample_rate);
     }
 
@@ -155,6 +220,7 @@ pub fn decode(
         bitrate,
         file_type,
         metadata,
+        pcm,
     })
 }
 
@@ -181,33 +247,97 @@ fn read_metadata(format: &mut Box<dyn FormatReader>) -> Metadata {
     m
 }
 
-/// Downmix a decoded buffer to mono f32 and append it. Formats other than the
-/// three common PCM widths are skipped (rare for DJ libraries).
-fn append_mono_f32(buffer: &AudioBufferRef, out: &mut Vec<f32>) {
+/// Downmix a decoded buffer to mono f32 and append it, noting on the way what only
+/// the separate channels and the integer samples show. Formats other than these
+/// are skipped (rare for DJ libraries).
+fn append_mono_f32(buffer: &AudioBufferRef, out: &mut Vec<f32>, pcm: &mut PcmStats) {
+    fn mix<S: symphonia::core::sample::Sample>(
+        buf: &symphonia::core::audio::AudioBuffer<S>,
+        out: &mut Vec<f32>,
+        pcm: &mut PcmStats,
+        integer: bool,
+        mut sample: impl FnMut(S, &mut PcmStats) -> f32,
+    ) {
+        let ch = buf.spec().channels.count();
+        let mut frame = vec![0.0f32; ch];
+        for i in 0..buf.frames() {
+            for (c, slot) in frame.iter_mut().enumerate() {
+                *slot = sample(buf.chan(c)[i], pcm);
+            }
+            pcm.frame(&frame, integer);
+            out.push(frame.iter().sum::<f32>() / ch as f32);
+        }
+    }
     match buffer {
-        AudioBufferRef::F32(buf) => {
-            let ch = buf.spec().channels.count();
-            for frame in 0..buf.frames() {
-                let sum: f32 = (0..ch).map(|c| buf.chan(c)[frame]).sum();
-                out.push(sum / ch as f32);
-            }
-        }
-        AudioBufferRef::S16(buf) => {
-            let ch = buf.spec().channels.count();
-            for frame in 0..buf.frames() {
-                let sum: f32 = (0..ch).map(|c| buf.chan(c)[frame] as f32 / 32768.0).sum();
-                out.push(sum / ch as f32);
-            }
-        }
-        AudioBufferRef::S32(buf) => {
-            let ch = buf.spec().channels.count();
-            for frame in 0..buf.frames() {
-                let sum: f32 = (0..ch)
-                    .map(|c| buf.chan(c)[frame] as f32 / 2_147_483_648.0)
-                    .sum();
-                out.push(sum / ch as f32);
-            }
-        }
+        AudioBufferRef::F32(buf) => mix(buf, out, pcm, false, |x, _| x),
+        AudioBufferRef::S16(buf) => mix(buf, out, pcm, true, |x, pcm| {
+            pcm.integer(16, x as i32);
+            x as f32 / 32_768.0
+        }),
+        AudioBufferRef::S24(buf) => mix(buf, out, pcm, true, |x, pcm| {
+            pcm.integer(24, x.inner());
+            x.inner() as f32 / 8_388_608.0
+        }),
+        // FLAC's, shifted up to fill all 32 bits whatever the file's own.
+        AudioBufferRef::S32(buf) => mix(buf, out, pcm, true, |x, pcm| {
+            pcm.integer(32, x);
+            x as f32 / 2_147_483_648.0
+        }),
         _ => debug!("unsupported sample format, skipping packet"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sixteen_bits_padded_to_twenty_four_show() {
+        let mut padded = PcmStats::default();
+        let mut real = PcmStats::default();
+        for i in 0..1000i32 {
+            let sixteen = (i * 37 % 65_536) - 32_768;
+            padded.integer(24, sixteen << 8);
+            real.integer(24, (sixteen << 8) | (i % 7));
+        }
+        assert_eq!(padded.real_bits(24), Some(16));
+        assert_eq!(real.real_bits(24), None);
+        // FLAC's, shifted up to 32 bits: a real 16-bit file uses all it says.
+        let mut flac = PcmStats::default();
+        for i in 1..1000i32 {
+            flac.integer(32, (i * 37) << 16);
+        }
+        assert_eq!(flac.real_bits(16), None);
+        assert_eq!(flac.real_bits(24), Some(16));
+    }
+
+    #[test]
+    fn mono_passed_off_as_stereo_shows() {
+        let (mut mono, mut stereo) = (PcmStats::default(), PcmStats::default());
+        for i in 0..1000 {
+            let x = (i as f32 * 0.1).sin() * 0.5;
+            mono.frame(&[x, x], true);
+            stereo.frame(&[x, x * 0.9], true);
+        }
+        assert!(mono.fake_stereo());
+        assert!(!stereo.fake_stereo());
+        assert!(!PcmStats::default().fake_stereo());
+    }
+
+    #[test]
+    fn clipping_counts_runs_of_three_at_full_scale() {
+        let mut pcm = PcmStats::default();
+        for x in [
+            0.5, 1.0, 1.0, 1.0, 1.0, 0.2, 1.0, 1.0, 0.1, -1.0, -1.0, -1.0,
+        ] {
+            pcm.frame(&[x, 0.0], true);
+        }
+        assert_eq!(pcm.clipped, 2);
+        // A lossy decoder going past full scale is not a flat cut.
+        let mut lossy = PcmStats::default();
+        for x in [1.02f32, 1.05, 1.01, 1.03, 0.98] {
+            lossy.frame(&[x.min(1.0), 0.0], false);
+        }
+        assert_eq!(lossy.clipped, 0);
     }
 }

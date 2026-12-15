@@ -235,14 +235,24 @@ async fn analysis_status_reflects_store_and_queue(pool: PgPool) {
     s.track(user, "aa08", "aa08").await;
     s.analysis_job("aa08", "dead").await;
     s.analysis_job("aa08", "running").await;
-    let analysis =
-        json!({"duration_secs": 372.5, "bpm": 128.0, "bitrate": 1411, "file_size": 14_900_000});
+    let analysis = json!({"duration_secs": 372.5, "bpm": 128.0, "bitrate": 1411, "file_size": 14_900_000,
+        "quality": {"sounds_like": {"kind": "lossy", "codec": "mp3", "kbps": 128},
+            "claims": {"kind": "lossy", "codec": "mp3", "kbps": 320}, "cutoff_hz": 16_812,
+            "sample_rate": 44_100, "real_sample_rate": null, "bits": null, "real_bits": null,
+            "fake_stereo": false, "clipped": 0, "reaches_320": false}});
     s.state
         .artifacts
         .put(
             "aa06",
             &[("analysis.json", analysis.to_string().as_bytes())],
         )
+        .unwrap();
+    // Analyzed before quality was measured.
+    s.track(user, "aa09", "aa09").await;
+    let older = json!({"duration_secs": 60.0, "bpm": 128.0, "file_size": 2_400_000});
+    s.state
+        .artifacts
+        .put("aa09", &[("analysis.json", older.to_string().as_bytes())])
         .unwrap();
 
     let (status, body) = s.get(user, "/tracks").await;
@@ -264,6 +274,7 @@ async fn analysis_status_reflects_store_and_queue(pool: PgPool) {
             ("aa06", "analyzed"),
             ("aa07", "pending"),
             ("aa08", "running"),
+            ("aa09", "analyzed"),
         ]
     );
     let rows = body.as_array().unwrap();
@@ -272,6 +283,11 @@ async fn analysis_status_reflects_store_and_queue(pool: PgPool) {
     assert_eq!(find("aa06")["size_bytes"], 14_900_000);
     // Of the file (14.9 MB in 6:12), not of the decoded audio.
     assert_eq!(find("aa06")["bitrate"], 320);
+    // But it sounds like a 128 kbps one.
+    assert_eq!(find("aa06")["quality"]["sounds_like"]["kbps"], 128);
+    assert_eq!(find("aa06")["quality"]["reaches_320"], false);
+    assert_eq!(find("aa09")["quality"], Value::Null);
+    assert_eq!(find("aa09")["bpm"], 128.0);
     // Not analyzed: the size comes from the raw file instead.
     assert_eq!(find("aa01")["bpm"], Value::Null);
     assert_eq!(find("aa01")["size_bytes"], 5);

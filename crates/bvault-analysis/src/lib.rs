@@ -12,11 +12,12 @@
 
 mod decode;
 mod error;
+mod quality;
 mod scan;
 mod tempo;
 mod waveform;
 
-pub use decode::{decode, AudioInfo, Metadata};
+pub use decode::{decode, AudioInfo, Metadata, PcmStats};
 pub use error::{Error, Result};
 pub use tempo::BpmRange;
 
@@ -27,6 +28,7 @@ use tracing::info;
 
 use bvault_core::{BeatGrid, TrackAnalysis};
 
+use quality::Spectrum;
 use scan::Scan;
 use tempo::Beats;
 
@@ -58,11 +60,22 @@ pub fn analyze_source(
     opts: &AnalyzeOptions,
 ) -> Result<TrackAnalysis> {
     let mut scan: Option<Scan> = None;
+    let mut spectrum: Option<Spectrum> = None;
     let audio = decode::decode(source, hint_ext, |samples, sample_rate| {
         scan.get_or_insert_with(|| Scan::new(sample_rate))
-            .push(samples)
+            .push(samples);
+        spectrum
+            .get_or_insert_with(|| Spectrum::new(sample_rate))
+            .push(samples);
     })?;
     let ticks = scan.map(Scan::finish).unwrap_or_default();
+    // What the file says it is: its own average bitrate. Cover art counts too, which
+    // only ever makes it say more.
+    let kbps = match audio.duration_secs > 0.0 {
+        true => (file_size as f64 * 8.0 / audio.duration_secs / 1000.0).round() as u32,
+        false => 0,
+    };
+    let quality = spectrum.map(|spectrum| spectrum.finish(&claims(&audio, kbps)));
 
     let beats = tempo::detect(&ticks, &opts.bpm_range).unwrap_or(Beats {
         bpm: DEFAULT_BPM,
@@ -86,7 +99,12 @@ pub fn analyze_source(
         .artist
         .unwrap_or_else(|| "Unknown Artist".to_string());
 
-    info!(bpm, duration = audio.duration_secs, "analyzed track");
+    info!(
+        bpm,
+        duration = audio.duration_secs,
+        ?quality,
+        "analyzed track"
+    );
 
     Ok(TrackAnalysis {
         // Export-time fields — assigned by the export builder, not here.
@@ -113,7 +131,38 @@ pub fn analyze_source(
         comment: None,
         track_number: audio.metadata.track_number,
         file_type: audio.file_type,
+        quality,
     })
+}
+
+/// Only how high up the sound of the file at `path` reaches, for tuning and
+/// checking that measure without the rest of the analysis.
+pub fn quality_of_path(path: &Path) -> Result<bvault_core::Quality> {
+    let file_size = std::fs::metadata(path)?.len();
+    let hint_ext = path.extension().and_then(|e| e.to_str());
+    let mut spectrum: Option<Spectrum> = None;
+    let audio = decode::decode(
+        Box::new(std::fs::File::open(path)?),
+        hint_ext,
+        |samples, rate| {
+            spectrum
+                .get_or_insert_with(|| Spectrum::new(rate))
+                .push(samples)
+        },
+    )?;
+    let spectrum = spectrum.ok_or(Error::NoDefaultTrack)?;
+    let kbps = (file_size as f64 * 8.0 / audio.duration_secs.max(1.0) / 1000.0).round() as u32;
+    Ok(spectrum.finish(&claims(&audio, kbps)))
+}
+
+fn claims(audio: &AudioInfo, kbps: u32) -> quality::Claims<'_> {
+    quality::Claims {
+        file_type: audio.file_type,
+        kbps,
+        sample_rate: audio.sample_rate,
+        bits: audio.bit_depth,
+        pcm: &audio.pcm,
+    }
 }
 
 /// Convenience wrapper: open a path, hash it for identity, and analyze.

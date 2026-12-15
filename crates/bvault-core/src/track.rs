@@ -51,6 +51,50 @@ pub struct TrackAnalysis {
     pub track_number: Option<u32>,
     /// File type (MP3, FLAC, etc.)
     pub file_type: FileType,
+    /// Whether the sound is as good as the file says. `None` in analyses made
+    /// before it was measured.
+    #[serde(default)]
+    pub quality: Option<Quality>,
+}
+
+/// What a track's sound is really worth, judged by the sound alone, and what the
+/// file says it is. Wherever the file came from, the same measures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Quality {
+    /// What the sound is worth: never more than what the file says.
+    pub sounds_like: Sound,
+    /// What the file says: lossless, or a codec at its average bitrate.
+    pub claims: Sound,
+    /// Where the treble stops short, if it does.
+    pub cutoff_hz: Option<u32>,
+    pub sample_rate: u32,
+    /// The rate the sound was made at, when the file's is higher than that: a
+    /// 96 kHz file with nothing above 22 kHz was made at 44.1 kHz.
+    pub real_sample_rate: Option<u32>,
+    /// Bits per sample the file says, for lossless files.
+    pub bits: Option<u16>,
+    /// The bits actually used, when fewer: 16-bit sound padded to 24.
+    pub real_bits: Option<u16>,
+    /// Both channels the same: mono passed off as stereo.
+    pub fake_stereo: bool,
+    /// Moments the sound is cut flat at full scale: three or more samples in a
+    /// row. The master's, not the file's: every copy has them.
+    pub clipped: u32,
+    /// Whether the sound is at least as good as a 320 kbps MP3. `None` when there
+    /// is no telling.
+    pub reaches_320: Option<bool>,
+}
+
+/// A kind of sound, as anyone who buys music knows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Sound {
+    /// As good as a CD, or better.
+    Lossless,
+    /// A lossy codec (`mp3`, `aac`, ...) at that many kbps.
+    Lossy { codec: String, kbps: u32 },
+    /// Too short or too quiet to tell.
+    Unknown,
 }
 
 /// Audio file type

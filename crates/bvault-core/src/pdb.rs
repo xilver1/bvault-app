@@ -1407,6 +1407,7 @@ mod tests {
             comment: None,
             track_number: Some(1),
             file_type: FileType::Mp3,
+            quality: None,
         }
     }
 

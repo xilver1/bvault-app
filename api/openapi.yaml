@@ -1545,6 +1545,27 @@ components:
       description: Body exceeds the size limit.
 
   schemas:
+    Sound:
+      type: object
+      required: [kind]
+      properties:
+        kind: { type: string, enum: [lossless, lossy, unknown] }
+        codec: { type: string, description: "For `lossy`: `mp3`, `aac` or `lossy`." }
+        kbps: { type: integer, description: "For `lossy`: the usual MP3 rate nearest." }
+    Quality:
+      type: object
+      required: [sounds_like, claims, sample_rate, fake_stereo, clipped]
+      properties:
+        sounds_like: { $ref: "#/components/schemas/Sound", description: "Never more than `claims`." }
+        claims: { $ref: "#/components/schemas/Sound" }
+        cutoff_hz: { type: [integer, "null"], description: "Where the treble stops short, if it does." }
+        sample_rate: { type: integer }
+        real_sample_rate: { type: [integer, "null"], description: "44100 or 48000 when nothing is above what that rate holds." }
+        bits: { type: [integer, "null"], description: "Bits per sample of lossless files." }
+        real_bits: { type: [integer, "null"], description: "The bits used, when fewer than `bits`." }
+        fake_stereo: { type: boolean, description: "Both channels the same." }
+        clipped: { type: integer, description: "Runs of three or more samples held flat at full scale." }
+        reaches_320: { type: [boolean, "null"], description: "At least as good as a 320 kbps MP3. Null when unknown." }
     Error:
       type: object
       required: [error]
@@ -1670,6 +1691,15 @@ components:
         duration_secs: { type: [number, "null"], description: "Null until analyzed." }
         bpm: { type: [number, "null"], description: "Null until analyzed." }
         bitrate: { type: [integer, "null"], description: "Average kbps of the file. Null until analyzed." }
+        quality:
+          description: |
+            What the sound is really worth, judged by the sound alone, and what the file
+            says. A 320 kbps MP3 or a FLAC made from a 128 kbps MP3 sounds like the 128:
+            its treble stops where that one's does. Null until analyzed, and in analyses
+            made before it was measured.
+          oneOf:
+            - type: "null"
+            - $ref: "#/components/schemas/Quality"
         size_bytes: { type: [integer, "null"], format: int64 }
         format:
           type: [string, "null"]

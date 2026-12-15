@@ -363,6 +363,9 @@ struct TrackView {
     /// Lowercase file extension, e.g. `mp3`.
     format: Option<String>,
     analysis_status: AnalysisStatus,
+    /// What the sound is really worth and what the file says, as the analysis
+    /// measured them (`bvault_core::Quality`). None in analyses made before.
+    quality: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -398,6 +401,8 @@ struct AnalysisSummary {
     duration_secs: f64,
     bpm: f64,
     file_size: u64,
+    #[serde(default)]
+    quality: Option<serde_json::Value>,
 }
 
 impl AnalysisSummary {
@@ -547,6 +552,7 @@ fn track_view(
         duration_secs: summary.as_ref().map(|s| s.duration_secs),
         bpm: summary.as_ref().map(|s| s.bpm),
         bitrate: summary.as_ref().and_then(|s| s.bitrate(format.as_deref())),
+        quality: summary.as_ref().and_then(|s| s.quality.clone()),
         size_bytes,
         format,
     }

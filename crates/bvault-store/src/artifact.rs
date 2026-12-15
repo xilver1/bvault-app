@@ -27,7 +27,9 @@ const MARKER: &str = ".complete";
 /// - 2: waveforms cover the whole track. Before, they stopped after 12.5 M samples.
 /// - 3: waveforms and beat grids like rekordbox's. Before, the grid drifted away from
 ///   the beat along the track, and the detail waveform had no colour.
-pub const REVISION: u32 = 3;
+/// - 4: whether the sound is as good as the file says (`quality`). Before, it wasn't
+///   measured.
+pub const REVISION: u32 = 4;
 
 /// Handle to the analysis store. `root` comes from config; artifact locations
 /// are derived from the hash, so nothing anywhere records them.
