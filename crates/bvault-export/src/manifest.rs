@@ -5,7 +5,7 @@
 //! pulling this crate (and SQLCipher/OpenSSL). It's re-exported here unchanged,
 //! so every server-side call site keeps using `bvault_export::Manifest` etc.
 
-use bvault_core::CuePoint;
+use bvault_core::{CuePoint, KeptTrack};
 
 pub use bvault_manifest::{Manifest, ManifestEntry, Source};
 
@@ -13,8 +13,12 @@ pub use bvault_manifest::{Manifest, ManifestEntry, Source};
 pub struct ExportInput<'a> {
     /// Every track in the export, with the ids given by [`crate::assign_ids`].
     pub tracks: &'a [ExportTrack],
-    /// Playlists as name -> member hashes (each hash also appears in `tracks`).
+    /// Playlists as name -> member hashes (each hash also appears in `tracks`),
+    /// or [`kept_member`]s.
     pub playlists: &'a [PlaylistInput],
+    /// Tracks another program put on the stick, written back as they were. Their
+    /// audio and analysis files are already there and aren't part of the build.
+    pub kept: &'a [KeptTrack],
     /// DJ profile name written to `djprofile.nxs`.
     pub profile_name: &'a str,
 }
@@ -35,6 +39,16 @@ pub struct ExportTrack {
     pub raw_location: String,
     /// What its owner put on top of the analysis.
     pub marks: Marks,
+}
+
+/// How a playlist names a kept track among its hashes: `kept:<id on the stick>`.
+pub fn kept_member(id: u32) -> String {
+    format!("kept:{id}")
+}
+
+/// The id on the stick of a playlist member that names a kept track.
+pub fn kept_id(member: &str) -> Option<u32> {
+    member.strip_prefix("kept:")?.parse().ok()
 }
 
 /// One playlist: a name and its member hashes, in playing order.

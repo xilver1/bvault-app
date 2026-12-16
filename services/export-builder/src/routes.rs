@@ -32,9 +32,10 @@ use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use base64::prelude::{Engine, BASE64_STANDARD};
 use bvault_export::{
-    assign_ids, build_export, read_pdb, CuePoint, ExportInput, ExportTrack, HotCueColor, Manifest,
-    Marks, PlaylistInput, Source,
+    assign_ids, build_export, kept_id, read_kept, read_pdb, CuePoint, ExportInput, ExportTrack,
+    HotCueColor, KeptTrack, Manifest, Marks, PlaylistInput, Source,
 };
 
 use crate::builds::Progress;
@@ -127,6 +128,14 @@ struct CreateExport {
     track_ids: HashMap<String, u32>,
     #[serde(default)]
     profile_name: Option<String>,
+    /// Ids, on the stick, of tracks another program put there, to keep as they
+    /// are. Playlists name them as `kept:<id>`.
+    #[serde(default)]
+    keep: Vec<u32>,
+    /// The stick's `export.pdb`, base64, when [`Self::keep`] names tracks: their
+    /// rows are taken from it.
+    #[serde(default)]
+    stick_pdb: Option<String>,
     /// Answer right away and prepare it meanwhile, see [`export_status`].
     #[serde(default)]
     background: bool,
@@ -190,9 +199,25 @@ async fn create_export(
         return Err(ExportError::BadRequest("no playlists selected".into()));
     }
 
+    let kept = kept_tracks(&req.keep, req.stick_pdb.as_deref()).await?;
+    // A kept track only through `keep`: the client has to know it is there.
+    for member in playlists.iter().flat_map(|p| &p.hashes) {
+        if let Some(id) = kept_id(member) {
+            if !kept.iter().any(|k| k.id == id) {
+                return Err(ExportError::BadRequest(format!(
+                    "{member} is not among the tracks kept"
+                )));
+            }
+        }
+    }
+
     // Only the caller's own, analysed tracks: the rest can't be exported, and
     // the client has to be able to say which and why.
-    let wanted: BTreeSet<String> = playlists.iter().flat_map(|p| p.hashes.clone()).collect();
+    let wanted: BTreeSet<String> = playlists
+        .iter()
+        .flat_map(|p| p.hashes.clone())
+        .filter(|h| kept_id(h).is_none())
+        .collect();
     let wanted: Vec<String> = wanted.into_iter().collect();
     let owned = st.meta.tracks_by_hash(user.id, &wanted).await?;
     let mut locations: HashMap<String, String> = owned
@@ -212,7 +237,7 @@ async fn create_export(
         };
         skipped.push(Skipped { hash, reason });
     }
-    if exported.is_empty() {
+    if exported.is_empty() && kept.is_empty() {
         return Err(ExportError::BadRequest(
             "no analyzed tracks to export".into(),
         ));
@@ -237,6 +262,7 @@ async fn create_export(
         id: Uuid::new_v4(),
         owner: user.id,
         tracks,
+        kept,
         playlists,
         profile: req.profile_name.unwrap_or_else(|| "bvault".to_string()),
         track_ids,
@@ -277,11 +303,34 @@ fn to_export(marks: bvault_meta::Marks) -> Marks {
     }
 }
 
+/// The tracks of `stick_pdb` that `keep` names, as they are there.
+async fn kept_tracks(keep: &[u32], stick_pdb: Option<&str>) -> ApiResult<Vec<KeptTrack>> {
+    if keep.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pdb = stick_pdb
+        .and_then(|b64| BASE64_STANDARD.decode(b64).ok())
+        .ok_or_else(|| ExportError::BadRequest("keep needs the stick's export.pdb".into()))?;
+    let all = tokio::task::spawn_blocking(move || read_kept(&pdb))
+        .await
+        .map_err(|e| ExportError::Internal(format!("reading the stick panicked: {e}")))?
+        .map_err(|e| ExportError::BadRequest(e.to_string()))?;
+    let keep: HashSet<u32> = keep.iter().copied().collect();
+    let kept: Vec<KeptTrack> = all.into_iter().filter(|k| keep.contains(&k.id)).collect();
+    if kept.len() != keep.len() {
+        return Err(ExportError::BadRequest(
+            "keep names a track the stick doesn't have".into(),
+        ));
+    }
+    Ok(kept)
+}
+
 /// An export ready to be built.
 struct Job {
     id: Uuid,
     owner: Uuid,
     tracks: Vec<ExportTrack>,
+    kept: Vec<KeptTrack>,
     playlists: Vec<PlaylistInput>,
     profile: String,
     track_ids: BTreeMap<String, u32>,
@@ -360,6 +409,7 @@ async fn build(st: &AppState, dir: &std::path::Path, job: Job) -> ApiResult<Crea
         id,
         owner,
         tracks,
+        kept,
         playlists,
         profile,
         track_ids,
@@ -373,6 +423,7 @@ async fn build(st: &AppState, dir: &std::path::Path, job: Job) -> ApiResult<Crea
             let input = ExportInput {
                 tracks: &tracks,
                 playlists: &playlists,
+                kept: &kept,
                 profile_name: &profile,
             };
             let total = tracks.len();
@@ -453,6 +504,13 @@ struct InspectedTrack {
     title: String,
     /// Set when it is one of the caller's tracks, written by an export of ours.
     hash: Option<String>,
+    /// Its analysis file and cover on the stick: those of a track another program
+    /// put there must survive every export, see `keep`.
+    analyze_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    artwork: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    artist: String,
 }
 
 #[derive(Serialize)]
@@ -473,10 +531,13 @@ async fn inspect(
         StatusCode::PAYLOAD_TOO_LARGE => ExportError::TooLarge,
         _ => ExportError::BadRequest("the file did not arrive whole".into()),
     })?;
-    let content = tokio::task::spawn_blocking(move || read_pdb(&body))
-        .await
-        .map_err(|e| ExportError::Internal(format!("inspect task panicked: {e}")))?
-        .map_err(|e| ExportError::BadRequest(e.to_string()))?;
+    let (content, rows) = tokio::task::spawn_blocking(move || {
+        Ok::<_, bvault_export::Error>((read_pdb(&body)?, read_kept(&body)?))
+    })
+    .await
+    .map_err(|e| ExportError::Internal(format!("inspect task panicked: {e}")))?
+    .map_err(|e| ExportError::BadRequest(e.to_string()))?;
+    let mut rows: HashMap<u32, KeptTrack> = rows.into_iter().map(|k| (k.id, k)).collect();
 
     let hashes: Vec<String> = content
         .tracks
@@ -487,13 +548,25 @@ async fn inspect(
     let owned = st.meta.tracks_by_hash(user.id, &hashes).await?;
     let owned: HashSet<String> = owned.into_iter().map(|t| t.hash).collect();
 
-    let tracks = content.tracks.into_iter().map(|t| InspectedTrack {
-        id: t.id,
-        hash: exported_hash(&t.path)
-            .filter(|h| owned.contains(*h))
-            .map(str::to_string),
-        path: t.path,
-        title: t.title,
+    let tracks = content.tracks.into_iter().map(|t| {
+        let row = rows.remove(&t.id);
+        InspectedTrack {
+            id: t.id,
+            hash: exported_hash(&t.path)
+                .filter(|h| owned.contains(*h))
+                .map(str::to_string),
+            path: t.path,
+            title: t.title,
+            analyze_path: row
+                .as_ref()
+                .map(|r| r.analyze_path.clone())
+                .unwrap_or_default(),
+            artwork: row
+                .as_ref()
+                .map(|r| r.links.artwork.clone())
+                .unwrap_or_default(),
+            artist: row.map(|r| r.links.artist).unwrap_or_default(),
+        }
     });
     let playlists = content.playlists.into_iter().map(|p| InspectedPlaylist {
         id: p.id,

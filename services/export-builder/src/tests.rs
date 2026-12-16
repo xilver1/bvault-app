@@ -198,15 +198,91 @@ async fn the_usb_gets_exactly_the_content_asked_for(pool: PgPool) {
             {"id": 2, "name": "Warm up", "track_ids": [9, 8]},
         ])
     );
+    let track = &content["tracks"][0];
+    assert_eq!((&track["id"], &track["hash"]), (&json!(7), &json!(B)));
+    assert_eq!(track["path"], format!("/Contents/{B}.mp3"));
+    assert_eq!(track["title"], format!("Title of {B}"));
     assert_eq!(
-        content["tracks"][0],
-        json!({
-            "id": 7,
-            "hash": B,
-            "path": format!("/Contents/{B}.mp3"),
-            "title": format!("Title of {B}"),
-        })
+        track["analyze_path"],
+        "/PIONEER/USBANLZ/P000/00000007/ANLZ0000.DAT"
     );
+}
+
+/// What rekordbox leaves on a stick: its own paths, and analyses BeatVault didn't make.
+fn rekordbox_stick() -> Vec<u8> {
+    let mut pdb = bvault_core::PdbBuilder::new();
+    for id in [3, 4] {
+        let mut t = analysis(&format!("{id:016x}"));
+        t.id = id;
+        t.file_path = format!("/Contents/Someone/Album/{id}.mp3");
+        t.title = format!("Rekordbox {id}");
+        pdb.add_track_with_artwork(
+            &t,
+            &format!("PIONEER/USBANLZ/P040/0001C81{id}/ANLZ0000.DAT"),
+            Some("/PIONEER/Artwork/00001/a1.jpg"),
+        );
+    }
+    pdb.add_playlist(1, 0, "Rekordbox", vec![3, 4]);
+    pdb.build().unwrap()
+}
+
+#[sqlx::test(migrations = "../gateway/migrations")]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn tracks_another_program_put_on_the_stick_stay(pool: PgPool) {
+    use base64::prelude::{Engine, BASE64_STANDARD};
+    let server = Server::new(pool);
+    let ana = server.user("ana").await;
+    server.track(&ana, A, true).await;
+    let stick = BASE64_STANDARD.encode(rekordbox_stick());
+
+    // One of hers goes into rekordbox's playlist, between its two.
+    let body = json!({
+        "playlists": [{"name": "Rekordbox", "hashes": ["kept:4", A, "kept:3"]}],
+        "keep": [3, 4],
+        "stick_pdb": stick,
+        "track_ids": {"kept:3": 3, "kept:4": 4},
+    });
+    let (status, export) = server.export(&ana, &body).await;
+    assert_eq!(status, StatusCode::OK, "{export}");
+    assert_eq!(export["track_ids"], json!({A: 5}));
+    // Their files are already there: nothing of theirs to copy.
+    let paths: Vec<&str> = export["manifest"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["usb_path"].as_str().unwrap())
+        .collect();
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.contains("Someone") || p.contains("P040")),
+        "{paths:?}"
+    );
+
+    let (_, pdb) = server.file(&ana, &export, PDB).await;
+    let (_, content) = server.inspect(&ana, pdb).await;
+    assert_eq!(
+        content["playlists"],
+        json!([{"id": 1, "name": "Rekordbox", "track_ids": [4, 5, 3]}])
+    );
+    let kept = &content["tracks"][0];
+    assert_eq!((&kept["id"], &kept["hash"]), (&json!(3), &Value::Null));
+    assert_eq!(kept["title"], "Rekordbox 3");
+    assert_eq!(
+        kept["analyze_path"],
+        "/PIONEER/USBANLZ/P040/0001C813/ANLZ0000.DAT"
+    );
+    assert_eq!(kept["artwork"], "/PIONEER/Artwork/00001/a1.jpg");
+
+    // Keeping is explicit, and only of what the stick has.
+    for wrong in [
+        json!({"playlists": [{"name": "R", "hashes": ["kept:3"]}], "keep": [4], "stick_pdb": stick}),
+        json!({"playlists": [{"name": "R", "hashes": ["kept:3"]}], "keep": [3]}),
+        json!({"playlists": [{"name": "R", "hashes": ["kept:3"]}], "keep": [3, 99], "stick_pdb": stick}),
+    ] {
+        let (status, _) = server.export(&ana, &wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}");
+    }
 }
 
 #[sqlx::test(migrations = "../gateway/migrations")]

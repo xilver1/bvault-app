@@ -24,7 +24,9 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
+use crate::kept::KeptTrack;
 use crate::track::TrackAnalysis;
+use std::collections::HashMap;
 
 /// Universal static SQLCipher passphrase for the device library.
 ///
@@ -232,6 +234,7 @@ struct DevLibBackupInfo<'a> {
 pub fn build_export_library(
     db_path: &std::path::Path,
     tracks: &[TrackAnalysis],
+    kept: &[KeptTrack],
     playlists: &[PlaylistSpec<'_>],
     opts: &DeviceLibraryOptions,
 ) -> Result<()> {
@@ -310,8 +313,16 @@ pub fn build_export_library(
         }
     };
     // Resolve each track's artist id up front.
+    // Kept tracks keep their own analysis file and cover; BeatVault's are named by id.
+    let kept_analyses: Vec<TrackAnalysis> = kept.iter().map(KeptTrack::analysis).collect();
+    let kept_paths: HashMap<u32, &KeptTrack> = kept.iter().map(|k| (k.id, k)).collect();
+    let image_for = |id: u32| match kept_paths.get(&id) {
+        Some(k) => (!k.links.artwork.is_empty()).then(|| k.links.artwork.clone()),
+        None => artwork_image_path(id),
+    };
+    let tracks: Vec<&TrackAnalysis> = tracks.iter().chain(&kept_analyses).collect();
     let mut track_artist_id: Vec<i64> = Vec::with_capacity(tracks.len());
-    for t in tracks {
+    for t in &tracks {
         let aid = artist_id_for(&t.artist, &mut artist_ids, &mut next_artist_id);
         track_artist_id.push(aid);
     }
@@ -326,8 +337,8 @@ pub fn build_export_library(
     // --- images (one per track that has artwork) -----------------------
     // Image id == track id for simplicity; only inserted when an artwork path
     // is known. Golden used `/PIONEER/Artwork/00001/b1.jpg`.
-    for t in tracks {
-        if let Some(path) = artwork_image_path(t.id) {
+    for t in &tracks {
+        if let Some(path) = image_for(t.id) {
             conn.execute(
                 "INSERT INTO image(image_id,path) VALUES(?1,?2)",
                 params![t.id as i64, path],
@@ -341,11 +352,14 @@ pub fn build_export_library(
         let bpmx100 = (t.bpm * 100.0).round() as i64;
         let length = t.duration_secs.round() as i64;
         let file_type = t.file_type as i64;
-        let anlz_dat = crate::anlz::generate_anlz_path(t.id);
+        let anlz_dat = match kept_paths.get(&t.id) {
+            Some(k) => k.analyze_path.clone(),
+            None => crate::anlz::generate_anlz_path(t.id),
+        };
         let anlz_dat = format!("/{}", anlz_dat.trim_start_matches('/'));
         let content_id = t.id as i64;
         let artist_id = track_artist_id[i];
-        let image_id = if artwork_image_path(t.id).is_some() {
+        let image_id = if image_for(t.id).is_some() {
             Some(t.id as i64)
         } else {
             None
@@ -503,7 +517,7 @@ mod tests {
         let db = dir.path().join("exportLibrary.db");
         let tracks: Vec<TrackAnalysis> = vec![];
         let opts = DeviceLibraryOptions::default();
-        build_export_library(&db, &tracks, &[], &opts).unwrap();
+        build_export_library(&db, &tracks, &[], &[], &opts).unwrap();
 
         // File must NOT be plaintext SQLite (i.e. it is encrypted).
         let head = std::fs::read(&db).unwrap();

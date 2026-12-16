@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::error::Result;
+use crate::kept::{KeptIds, KeptTrack};
 use crate::page::{FileHeader, IndexPageBuilder, PageBuilder, PageType, TablePointer, PAGE_SIZE};
 use crate::string::{encode_isrc, encode_string};
 use crate::track::TrackAnalysis;
@@ -20,6 +21,8 @@ const SUBTYPE_TRACK: u16 = 0x0024; // Track rows always use 2-byte offsets
 /// High-level database builder
 pub struct PdbBuilder {
     tracks: Vec<TrackInfo>,
+    /// Tracks another program put on the stick, written again as they were.
+    kept: Vec<(KeptTrack, KeptIds)>,
     artists: HashMap<String, u32>,
     albums: HashMap<(String, u32), u32>, // (album_name, artist_id) -> album_id
     genres: HashMap<String, u32>,
@@ -70,6 +73,7 @@ impl PdbBuilder {
     pub fn new() -> Self {
         Self {
             tracks: Vec::new(),
+            kept: Vec::new(),
             artists: HashMap::new(),
             albums: HashMap::new(),
             genres: HashMap::new(),
@@ -147,6 +151,37 @@ impl PdbBuilder {
         });
 
         track_id
+    }
+
+    /// Add a track another program put on the stick, as it was (see
+    /// [`crate::kept`]). It keeps its id; returns it.
+    pub fn add_kept_track(&mut self, track: &KeptTrack) -> u32 {
+        let links = &track.links;
+        let artist = self.get_or_create_artist(&links.artist);
+        let album = match &links.album {
+            Some((name, album_artist)) => {
+                let album_artist = self.get_or_create_artist(album_artist);
+                self.get_or_create_album(name, album_artist)
+            }
+            None => 0,
+        };
+        // Keys are kept by their rekordbox number; a name that isn't one is dropped.
+        let key = (1..=24u8)
+            .find(|id| crate::track::Key::from_rekordbox_id(*id).name() == links.key)
+            .map_or(0, |id| self.get_or_create_key(id, &links.key));
+        let ids = KeptIds {
+            artist,
+            composer: self.get_or_create_artist(&links.composer),
+            original_artist: self.get_or_create_artist(&links.original_artist),
+            remixer: self.get_or_create_artist(&links.remixer),
+            album,
+            genre: self.get_or_create_genre(&links.genre),
+            label: self.get_or_create_label(&links.label),
+            key,
+            artwork: self.get_or_create_artwork(&links.artwork),
+        };
+        self.kept.push((track.clone(), ids));
+        track.id
     }
 
     /// Add a playlist
@@ -347,7 +382,7 @@ impl PdbBuilder {
         // Update header with final values
         header.next_unused_page = final_next_unused;
         header.sequence = sequence;
-        header.track_count = self.tracks.len() as u32; // Set track count (field 0x10)
+        header.track_count = (self.tracks.len() + self.kept.len()) as u32; // field 0x10
         all_pages[0] = header.to_page();
 
         // Flatten to single buffer
@@ -442,7 +477,7 @@ impl PdbBuilder {
 
     /// Build track data pages
     fn build_track_data_pages(&self, next_idx: &mut u32) -> Result<(Vec<Vec<u8>>, bool)> {
-        if self.tracks.is_empty() {
+        if self.tracks.is_empty() && self.kept.is_empty() {
             return self.build_empty_data_pages(next_idx);
         }
 
@@ -450,9 +485,14 @@ impl PdbBuilder {
         let mut current_page = PageBuilder::new(*next_idx, PageType::Tracks);
         *next_idx += 1;
 
+        // In the order the tracks were added, the kept ones after.
+        let mut rows = Vec::with_capacity(self.tracks.len() + self.kept.len());
         for track in &self.tracks {
-            let row_data = self.build_track_row(track)?;
+            rows.push(self.build_track_row(track)?);
+        }
+        rows.extend(self.kept.iter().map(|(track, ids)| track.row(ids)));
 
+        for row_data in rows {
             if current_page.would_overflow(row_data.len()) {
                 let next = *next_idx;
                 pages.push(current_page.finalize(next));

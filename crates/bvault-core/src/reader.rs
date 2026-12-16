@@ -7,9 +7,10 @@
 //! The bytes come from a stick a client plugged in, so nothing in them is
 //! trusted: every access is checked and damage is an error, never a panic.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::{Error, Result};
+use crate::kept::{self, KeptLinks, KeptTrack};
 use crate::page::{PageType, HEAP_START, PAGE_SIZE, ROWS_PER_GROUP, ROW_GROUP_SIZE};
 
 /// What an `export.pdb` says is on the stick.
@@ -91,6 +92,106 @@ pub fn read_pdb(data: &[u8]) -> Result<PdbContent> {
         tracks,
         playlists: playlists.into_iter().map(|(_, p)| p).collect(),
     })
+}
+
+/// Every track of the stick, each as it is in its row, to be written again as
+/// it was (see [`crate::kept`]).
+pub fn read_kept(data: &[u8]) -> Result<Vec<KeptTrack>> {
+    read_pdb(data)?; // the header, and that the tables read at all
+    let names = |table, at: fn(&[u8]) -> Result<(u32, usize)>| -> Result<HashMap<u32, String>> {
+        rows(data, table)?
+            .into_iter()
+            .map(|row| {
+                let (id, name_at) = at(row)?;
+                Ok((id, string_at(row, name_at)?))
+            })
+            .collect()
+    };
+    let artists = names(PageType::Artists, |row| {
+        let far = u16_at(row, 0)? == 0x64;
+        let name_at = if far {
+            u16_at(row, 0x0A)? as usize
+        } else {
+            *row.get(9)
+                .ok_or_else(|| damaged("an artist is cut short"))? as usize
+        };
+        Ok((u32_at(row, 4)?, name_at))
+    })?;
+    let genres = names(PageType::Genres, |row| Ok((u32_at(row, 0)?, 4)))?;
+    let labels = names(PageType::Labels, |row| Ok((u32_at(row, 0)?, 4)))?;
+    let keys = names(PageType::Keys, |row| Ok((u32_at(row, 0)?, 8)))?;
+    let artwork = names(PageType::Artwork, |row| Ok((u32_at(row, 0)?, 4)))?;
+    let mut albums = HashMap::new();
+    for row in rows(data, PageType::Albums)? {
+        let far = u16_at(row, 0)? == 0x84;
+        let name_at = if far {
+            u16_at(row, 0x16)? as usize
+        } else {
+            *row.get(0x15)
+                .ok_or_else(|| damaged("an album is cut short"))? as usize
+        };
+        albums.insert(
+            u32_at(row, 0x0C)?,
+            (string_at(row, name_at)?, u32_at(row, 0x08)?),
+        );
+    }
+
+    let name = |table: &HashMap<u32, String>, id: u32| table.get(&id).cloned().unwrap_or_default();
+    let mut kept = Vec::new();
+    for row in rows(data, PageType::Tracks)? {
+        let fixed = row
+            .get(..kept::FIXED)
+            .ok_or_else(|| damaged("a track is cut short"))?
+            .to_vec();
+        let link = |at| u32_at(row, at);
+        let mut strings = Vec::with_capacity(kept::STRINGS);
+        for i in 0..kept::STRINGS {
+            let at = u16_at(row, kept::FIXED + i * 2)? as usize;
+            let len = string_len(row, at)?;
+            strings.push(
+                row.get(at..at + len)
+                    .ok_or_else(|| damaged("a text is cut short"))?
+                    .to_vec(),
+            );
+        }
+        kept.push(KeptTrack {
+            id: link(kept::link::ID)?,
+            path: track_string(row, kept::string::FILE_PATH)?,
+            title: track_string(row, kept::string::TITLE)?,
+            analyze_path: track_string(row, kept::string::ANALYZE_PATH)?,
+            links: KeptLinks {
+                artist: name(&artists, link(kept::link::ARTIST)?),
+                composer: name(&artists, link(kept::link::COMPOSER)?),
+                original_artist: name(&artists, link(kept::link::ORIGINAL_ARTIST)?),
+                remixer: name(&artists, link(kept::link::REMIXER)?),
+                album: albums
+                    .get(&link(kept::link::ALBUM)?)
+                    .map(|(album, artist)| (album.clone(), name(&artists, *artist))),
+                genre: name(&genres, link(kept::link::GENRE)?),
+                label: name(&labels, link(kept::link::LABEL)?),
+                key: name(&keys, link(kept::link::KEY)?),
+                artwork: name(&artwork, link(kept::link::ARTWORK)?),
+            },
+            fixed,
+            strings,
+        });
+    }
+    kept.sort_by_key(|t| t.id);
+    Ok(kept)
+}
+
+/// The bytes a DeviceSQL string takes, its header included.
+fn string_len(row: &[u8], at: usize) -> Result<usize> {
+    let flag = *row.get(at).ok_or_else(|| damaged("a text is cut short"))?;
+    let len = if flag & 1 == 1 {
+        (flag >> 1) as usize
+    } else {
+        u16_at(row, at + 1)? as usize
+    };
+    if len == 0 {
+        return Err(damaged("a text has no length"));
+    }
+    Ok(len)
 }
 
 /// Every row present in a table. Each slice starts at the row and runs to the
@@ -288,6 +389,95 @@ mod tests {
         let content = read_pdb(&data).unwrap();
         assert_eq!(content.tracks.len(), 1);
         assert_eq!(content.tracks[0].title, "Kept");
+    }
+
+    /// A stick another program wrote, made here with every kind of link.
+    fn foreign_stick() -> Vec<u8> {
+        let mut pdb = PdbBuilder::new();
+        for (id, title) in [(5, "Uno"), (9, "Dos ñ")] {
+            let mut t = track(id, title);
+            t.file_path = format!("/Contents/Someone/Album/{title}.mp3");
+            t.album = Some("Album".into());
+            t.genre = Some("Techno".into());
+            t.label = Some("Label".into());
+            t.key = Some(crate::track::Key::from_rekordbox_id(3));
+            t.bpm = 131.5;
+            pdb.add_track_with_artwork(
+                &t,
+                &format!("PIONEER/USBANLZ/P040/0001C81{id}/ANLZ0000.DAT"),
+                Some("/PIONEER/Artwork/00001/a1.jpg"),
+            );
+        }
+        pdb.add_playlist(1, 0, "Rekordbox", vec![9, 5]);
+        pdb.build().unwrap()
+    }
+
+    #[test]
+    fn kept_tracks_come_back_as_they_were() {
+        let stick = foreign_stick();
+        let kept = read_kept(&stick).unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[1].id, 9);
+        assert_eq!(kept[1].title, "Dos ñ");
+        assert_eq!(
+            kept[1].analyze_path,
+            "/PIONEER/USBANLZ/P040/0001C819/ANLZ0000.DAT"
+        );
+        let links = &kept[1].links;
+        assert_eq!(
+            (&*links.artist, &*links.genre, &*links.label),
+            ("Artist", "Techno", "Label")
+        );
+        assert_eq!(
+            links.album,
+            Some(("Album".to_string(), "Artist".to_string()))
+        );
+        assert_eq!(links.artwork, "/PIONEER/Artwork/00001/a1.jpg");
+        assert_eq!(links.key, crate::track::Key::from_rekordbox_id(3).name());
+        assert_eq!(kept[1].analysis().bpm, 131.5);
+
+        // Written again beside a track of ours, which takes the first ids of
+        // every table: the kept ones' links move, and still say the same.
+        let mut pdb = PdbBuilder::new();
+        let mut ours = track(10, "Nuestra");
+        ours.artist = "Otro".into();
+        ours.genre = Some("House".into());
+        ours.key = Some(crate::track::Key::from_rekordbox_id(7));
+        pdb.add_track(&ours, "PIONEER/USBANLZ/P000/0000000A/ANLZ0000.DAT");
+        for k in &kept {
+            pdb.add_kept_track(k);
+        }
+        pdb.add_playlist(1, 0, "Rekordbox", vec![9, 10, 5]);
+        let rebuilt = pdb.build().unwrap();
+
+        let again = read_kept(&rebuilt).unwrap();
+        assert_eq!(again.len(), 3);
+        for (before, after) in kept.iter().zip(again.iter().filter(|k| k.id != 10)) {
+            assert_eq!(
+                (before.id, &before.title, &before.path),
+                (after.id, &after.title, &after.path)
+            );
+            assert_eq!(before.analyze_path, after.analyze_path);
+            assert_eq!(before.links, after.links);
+            assert_eq!(before.strings, after.strings);
+            let unlinked = |k: &KeptTrack| {
+                let mut f = k.fixed.clone();
+                for at in [0x0C, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x3C, 0x40, 0x44] {
+                    f[at..at + 4].fill(0);
+                }
+                f
+            };
+            assert_eq!(unlinked(before), unlinked(after));
+        }
+        assert_ne!(
+            kept[0].fixed[0x44..0x48],
+            again[0].fixed[0x44..0x48],
+            "the artist id moved"
+        );
+        assert_eq!(
+            read_pdb(&rebuilt).unwrap().playlists[0].track_ids,
+            [9, 10, 5]
+        );
     }
 
     #[test]

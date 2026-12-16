@@ -80,6 +80,7 @@ impl Stores {
         let input = ExportInput {
             tracks: &tracks,
             playlists: &playlists,
+            kept: &[],
             profile_name: "test",
         };
         let staging = TempDir::new_in(self.dir.path()).unwrap().keep();

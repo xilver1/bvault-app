@@ -17,7 +17,9 @@ use bvault_core::{
 use bvault_hash::Checksum;
 use bvault_store::{ArtifactStore, RawStore};
 
-use crate::manifest::{ExportInput, ExportTrack, Manifest, ManifestEntry, PlaylistInput, Source};
+use crate::manifest::{
+    kept_id, ExportInput, ExportTrack, Manifest, ManifestEntry, PlaylistInput, Source,
+};
 use crate::{Error, Result};
 
 /// Render the export's brain into `staging` and return the manifest of the full
@@ -93,18 +95,29 @@ pub fn build_export(
         .filter(|p| !p.name.is_empty())
         .collect();
     playlists.sort_by(|a, b| a.name.cmp(&b.name));
+    let kept_ids: std::collections::HashSet<u32> = input.kept.iter().map(|k| k.id).collect();
     let content_ids: Vec<Vec<u32>> = playlists
         .iter()
         .map(|p| {
             p.hashes
                 .iter()
-                .filter_map(|h| id_by_hash.get(h.as_str()).copied())
+                .filter_map(|h| match kept_id(h) {
+                    Some(id) => kept_ids.contains(&id).then_some(id),
+                    None => id_by_hash.get(h.as_str()).copied(),
+                })
                 .collect()
         })
         .collect();
 
     // 3. Device Library Plus: encrypted exportLibrary.db + its backup json.
-    write_device_library(&analyses, &playlists, &content_ids, staging, &mut entries)?;
+    write_device_library(
+        &analyses,
+        input.kept,
+        &playlists,
+        &content_ids,
+        staging,
+        &mut entries,
+    )?;
 
     // 4. Aux files.
     write_staged(
@@ -124,6 +137,9 @@ pub fn build_export(
     let mut pdb = PdbBuilder::new();
     for a in &analyses {
         pdb.add_track(a, &generate_anlz_path(a.id));
+    }
+    for k in input.kept {
+        pdb.add_kept_track(k);
     }
     for (i, p) in playlists.iter().enumerate() {
         pdb.add_playlist((i as u32) + 1, 0, &p.name, content_ids[i].clone());
@@ -165,6 +181,7 @@ fn write_anlz(a: &TrackAnalysis, staging: &Path, entries: &mut Vec<ManifestEntry
 /// derived from the export's contents, then core builds the encrypted db.
 fn write_device_library(
     analyses: &[TrackAnalysis],
+    kept: &[bvault_core::KeptTrack],
     playlists: &[&PlaylistInput],
     content_ids: &[Vec<u32>],
     staging: &Path,
@@ -193,7 +210,7 @@ fn write_device_library(
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    build_export_library(&db_path, analyses, &specs, &opts)?;
+    build_export_library(&db_path, analyses, kept, &specs, &opts)?;
     let mut checksum = Checksum::new();
     let db_size = io::copy(&mut fs::File::open(&db_path)?, &mut checksum)?;
     entries.push(ManifestEntry {

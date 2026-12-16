@@ -10,6 +10,7 @@
 pub mod anlz;
 pub mod auxiliary;
 pub mod error;
+pub mod kept;
 pub mod mp3;
 pub mod page;
 pub mod pdb;
@@ -34,9 +35,10 @@ pub use auxiliary::{
     generate_djprofile, ARTWORK_FULL_SIZE, ARTWORK_THUMBNAIL_SIZE,
 };
 pub use error::{Error, Result};
+pub use kept::{KeptLinks, KeptTrack};
 pub use mp3::{android_lag_ms, Mp3Header};
 pub use pdb::PdbBuilder;
-pub use reader::{read_pdb, PdbContent, PdbPlaylist, PdbTrack};
+pub use reader::{read_kept, read_pdb, PdbContent, PdbPlaylist, PdbTrack};
 pub use track::{
     Beat, BeatGrid, CuePoint, CueType, FileType, HotCueColor, Key, Quality, Sound, TrackAnalysis,
     Waveform, WaveformColorEntry, WaveformColorPreview, WaveformColorPreviewColumn, WaveformColumn,
