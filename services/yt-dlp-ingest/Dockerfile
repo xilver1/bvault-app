@@ -4,7 +4,7 @@ FROM public.ecr.aws/docker/library/python:3.11-slim
 # from the PO token (which comes from the sidecar); it's belt-and-suspenders for
 # the signature path that 2026 YouTube increasingly gates. Drop it if you want a
 # leaner image and your videos don't need it.
-COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+COPY --from=mirror.gcr.io/denoland/deno:bin /deno /usr/local/bin/deno
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
