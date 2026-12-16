@@ -258,6 +258,13 @@ async fn tracks_another_program_put_on_the_stick_stay(pool: PgPool) {
             .any(|p| p.contains("Someone") || p.contains("P040")),
         "{paths:?}"
     );
+    // Nor its DJ profile and player settings.
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.ends_with("djprofile.nxs") || p.ends_with("DEVSETTING.DAT")),
+        "{paths:?}"
+    );
 
     let (_, pdb) = server.file(&ana, &export, PDB).await;
     let (_, content) = server.inspect(&ana, pdb).await;

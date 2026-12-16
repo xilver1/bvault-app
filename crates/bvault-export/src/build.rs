@@ -119,19 +119,22 @@ pub fn build_export(
         &mut entries,
     )?;
 
-    // 4. Aux files.
-    write_staged(
-        staging,
-        "PIONEER/DEVSETTING.DAT",
-        &generate_devsetting(),
-        &mut entries,
-    )?;
-    write_staged(
-        staging,
-        "PIONEER/djprofile.nxs",
-        &generate_djprofile(input.profile_name),
-        &mut entries,
-    )?;
+    // 4. Aux files. A stick another program wrote already has them, with the
+    // DJ's own name and player settings: those stay.
+    if input.kept.is_empty() {
+        write_staged(
+            staging,
+            "PIONEER/DEVSETTING.DAT",
+            &generate_devsetting(),
+            &mut entries,
+        )?;
+        write_staged(
+            staging,
+            "PIONEER/djprofile.nxs",
+            &generate_djprofile(input.profile_name),
+            &mut entries,
+        )?;
+    }
 
     // 5. export.pdb
     let mut pdb = PdbBuilder::new();
