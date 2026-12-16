@@ -1030,6 +1030,69 @@ async fn a_batch_respects_its_limits(pool: PgPool) {
     assert_eq!(s.downloads(user).await, json!([]));
 }
 
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_spotify_playlist_keeps_its_order_whatever_finishes_first(pool: PgPool) {
+    let s = Server::new(pool);
+    let user = s.user("dj").await;
+    let set = s.playlist(user, "Perreo", &[]).await;
+    let track = |id: char, title: &str| {
+        json!({
+            "url": format!("https://open.spotify.com/track/{}", id.to_string().repeat(22)),
+            "title": title,
+            "match": {"title": title, "artists": ["Dúo"], "duration_ms": 200_000,
+                      "preview_url": "https://p.scdn.co/mp3-preview/x"},
+        })
+    };
+    let body = json!({"videos": [track('a', "Uno"), track('b', "Dos"), track('c', "Tres")], "playlist_ids": [set]});
+    let path = "/ingest/ytdlp/batch";
+    let (status, answer) = s.call(user, "POST", path, Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["queued"], 3);
+
+    // yt-dlp-ingest is told what to look for.
+    let downloads = s.downloads(user).await;
+    let job = |title: &str| {
+        downloads
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["title"] == title)
+            .unwrap()["job_id"]
+            .as_i64()
+            .unwrap()
+    };
+    let payload: (Value,) = sqlx::query_as("select payload from jobs where id = $1")
+        .bind(job("Dos"))
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(payload.0["match"]["artists"], json!(["Dúo"]));
+    assert_eq!(
+        payload.0["url"],
+        format!("https://open.spotify.com/track/{}", "b".repeat(22))
+    );
+
+    for (title, hash) in [("Tres", "cc33"), ("Uno", "aa11"), ("Dos", "bb22")] {
+        s.track(user, hash, title).await;
+        let report = json!({"ok": true, "result": {"hash": hash}});
+        s.report(user, job(title), report).await;
+    }
+    let members = format!("/playlists/{set}/tracks");
+    assert_eq!(
+        column(&s.get(user, &members).await.1, "hash"),
+        ["aa11", "bb22", "cc33"]
+    );
+
+    // Anything else is no Spotify track.
+    let mut wrong = track('d', "Cuatro");
+    wrong["url"] = json!("http://10.0.0.1/admin");
+    let (status, _) = s
+        .call(user, "POST", path, Some(json!({"videos": [wrong]})))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 /// A cookies.txt of someone signed in to YouTube.
 fn account(value: &str) -> String {
     format!(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\t{value}\n")

@@ -404,12 +404,13 @@ impl Meta {
         Ok(())
     }
 
-    /// Put the track a job produced in the playlists it was meant for. Safe to
-    /// repeat. Playlists deleted meanwhile are gone from `job_playlists` too.
+    /// Put the track a job produced in the playlists it was meant for, where it
+    /// was asked for rather than where it finished. Safe to repeat. Playlists
+    /// deleted meanwhile are gone from `job_playlists` too.
     pub async fn file_job_track(&self, user_id: Uuid, job_id: i64, hash: &str) -> Result<()> {
         sqlx::query(
-            "insert into playlist_tracks (playlist_id, hash)
-             select p.id, ut.hash
+            "insert into playlist_tracks (playlist_id, hash, added_at)
+             select p.id, ut.hash, jp.filed_at
              from job_playlists jp
              join playlists p on p.id = jp.playlist_id and p.user_id = $1
              join user_tracks ut on ut.user_id = $1 and ut.hash = $3

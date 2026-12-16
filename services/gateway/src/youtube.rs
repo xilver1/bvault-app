@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 use uuid::Uuid;
 
-use bvault_jobs::{JobKind, JobStatus, YtDlpIngestJob};
+use bvault_jobs::{JobKind, JobStatus, SpotifyTrack, YtDlpIngestJob};
 use bvault_meta::SearchResult;
 
 use crate::error::{ApiResult, GatewayError};
@@ -59,6 +59,32 @@ pub async fn playlist(
     Query(query): Query<PlaylistQuery>,
 ) -> ApiResult<Json<YoutubePlaylist>> {
     ask(&st, &user, "/playlist", &[("url", query.url)])
+        .await
+        .map(Json)
+}
+
+/// A public Spotify playlist: which recordings, in which order. The audio comes
+/// from YouTube, a track at a time, as `ingest_batch` downloads.
+#[derive(Serialize, Deserialize)]
+pub struct SpotifyPlaylist {
+    title: String,
+    tracks: Vec<SpotifyPlaylistTrack>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SpotifyPlaylistTrack {
+    /// Spotify's id of the track.
+    id: String,
+    #[serde(flatten)]
+    track: SpotifyTrack,
+}
+
+pub async fn spotify_playlist(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Query(query): Query<PlaylistQuery>,
+) -> ApiResult<Json<SpotifyPlaylist>> {
+    ask(&st, &user, "/spotify/playlist", &[("url", query.url)])
         .await
         .map(Json)
 }
@@ -150,9 +176,7 @@ async fn ask<T: DeserializeOwned>(
             .json()
             .await
             .map_err(|e| GatewayError::Internal(format!("yt-dlp {route}: {e}"))),
-        StatusCode::BAD_REQUEST => Err(GatewayError::BadRequest(
-            "not a YouTube playlist link".into(),
-        )),
+        StatusCode::BAD_REQUEST => Err(GatewayError::BadRequest("not a playlist link".into())),
         StatusCode::NOT_FOUND => Err(GatewayError::NotFound),
         StatusCode::PRECONDITION_FAILED => Err(GatewayError::YoutubeSignIn),
         status => Err(GatewayError::Internal(format!("yt-dlp {route}: {status}"))),
@@ -174,8 +198,26 @@ pub struct BatchRequest {
 
 #[derive(Deserialize)]
 struct BatchVideo {
+    /// A YouTube video, or the page of a Spotify track if `wanted` is there.
     url: String,
     title: Option<String>,
+    /// The Spotify track to find on YouTube.
+    #[serde(rename = "match", default)]
+    wanted: Option<SpotifyTrack>,
+}
+
+/// Is `video` a Spotify track to look for, and one described within reason?
+fn valid_spotify(video: &BatchVideo) -> bool {
+    let Some(wanted) = &video.wanted else {
+        return true;
+    };
+    let id = video.url.strip_prefix("https://open.spotify.com/track/");
+    id.is_some_and(|id| id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && !wanted.title.trim().is_empty()
+        && wanted.title.len() <= 300
+        && wanted.artists.len() <= 30
+        && wanted.artists.iter().all(|a| a.len() <= 200)
+        && wanted.preview_url.as_ref().is_none_or(|u| u.len() <= 500)
 }
 
 #[derive(Serialize, Default)]
@@ -200,6 +242,11 @@ pub async fn ingest_batch(
         return Err(GatewayError::BadRequest(format!(
             "at most {MAX_BATCH} videos at once"
         )));
+    }
+    if !req.videos.iter().all(valid_spotify) {
+        return Err(GatewayError::BadRequest(
+            "a Spotify track is named by its page".into(),
+        ));
     }
     for id in &req.playlist_ids {
         st.meta
@@ -244,6 +291,7 @@ pub async fn ingest_batch(
                     url: video.url,
                     user_id: user.id.to_string(),
                     title: video.title,
+                    wanted: video.wanted,
                 };
                 st.queue
                     .enqueue(JobKind::YtDlpIngest, &dedup_key, &payload, 1)

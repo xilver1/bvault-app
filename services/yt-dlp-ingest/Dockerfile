@@ -25,7 +25,7 @@ WORKDIR /app
 COPY services/yt-dlp-ingest/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY services/yt-dlp-ingest/app.py .
+COPY services/yt-dlp-ingest/app.py services/yt-dlp-ingest/spotify.py ./
 
 EXPOSE 8080
 

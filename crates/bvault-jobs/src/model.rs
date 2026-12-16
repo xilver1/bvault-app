@@ -46,6 +46,20 @@ pub struct YtDlpIngestJob {
     /// What the client called it, shown until the track itself exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// For a Spotify track (`url` is its page): the recording to find on YouTube.
+    #[serde(rename = "match", default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<SpotifyTrack>,
+}
+
+/// A track as Spotify describes it: what yt-dlp-ingest looks for on YouTube, and
+/// the 30-second preview it checks the candidates against.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpotifyTrack {
+    pub title: String,
+    pub artists: Vec<String>,
+    pub duration_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
 }
 
 /// Lifecycle state. Postgres enum `job_status`.

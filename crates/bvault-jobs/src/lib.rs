@@ -15,7 +15,7 @@ mod model;
 mod queue;
 mod soulseek;
 
-pub use model::{AnalysisJob, Job, JobKind, JobStatus, YtDlpIngestJob};
+pub use model::{AnalysisJob, Job, JobKind, JobStatus, SpotifyTrack, YtDlpIngestJob};
 pub use queue::Queue;
 pub use soulseek::{
     Confidence, FoundTrack, SearchMode, SearchStep, SoulseekDownloadJob, SoulseekFile,

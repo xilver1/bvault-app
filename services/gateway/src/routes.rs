@@ -82,6 +82,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/search", get(youtube::search))
         .route("/ytdlp/playlist", get(youtube::playlist))
         .route("/ytdlp/my-playlists", get(youtube::my_playlists))
+        .route("/spotify/playlist", get(youtube::spotify_playlist))
         .route("/jobs/{id}", get(get_job))
         .route("/internal/jobs/{id}", post(report_job))
         .route("/internal/jobs/claim", post(claim_job))
@@ -1123,6 +1124,7 @@ async fn ingest_ytdlp(
         url: req.url.clone(),
         user_id: user.id.to_string(),
         title: req.title,
+        wanted: None,
     };
     let job_id = st
         .queue

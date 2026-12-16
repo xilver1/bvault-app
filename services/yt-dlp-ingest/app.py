@@ -11,8 +11,12 @@ from fastapi import FastAPI, BackgroundTasks, HTTPException, Header, Query
 from pydantic import BaseModel
 import httpx
 import shutil, uuid
+import urllib.error
+import urllib.parse
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
+
+import spotify
 from anyio import CapacityLimiter, to_thread
 
 from opentelemetry import trace
@@ -201,6 +205,8 @@ async def claim_worker_loop():
     async def handle_job(job):
         url = job["payload"]["url"]
         user_id = job["payload"]["user_id"]
+        # A Spotify track: which video it is has to be found first.
+        match = job["payload"].get("match")
         job_id = job["id"]
 
         # Join the trace of whoever asked for this ingest. The gateway stored its
@@ -233,7 +239,7 @@ async def claim_worker_loop():
                 for attempt in range(MAX_RETRIES + 1):
                     span.set_attribute("job.attempt", attempt + 1)
                     # The thread limiter ensures only 2 of these actually run concurrently
-                    success, permanent, err_str, track_hash = await to_thread.run_sync(process_yt_dlp_once, url, user_id, job_id, GATEWAY_URL)
+                    success, permanent, err_str, track_hash = await to_thread.run_sync(process_yt_dlp_once, url, user_id, job_id, GATEWAY_URL, match)
 
                     if success:
                         _report_job(job_id, user_id, GATEWAY_URL, ok=True, track_hash=track_hash)
@@ -306,7 +312,7 @@ def _report_job(job_id: int, user_id: str, gateway_url: str, ok: bool, error: Op
         log.exception("failed to report job %s", job_id)
 
 
-def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url: str):
+def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url: str, match: Optional[dict] = None):
     job_tmp = os.path.join(tempfile.gettempdir(), f"ytdlp-{job_id}-{uuid.uuid4().hex[:8]}")
     os.makedirs(job_tmp, exist_ok=True)
     
@@ -368,11 +374,17 @@ def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url:
         }
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
-            mp3_filename = os.path.splitext(filename)[0] + ".mp3"
-            title = info.get("title") or info.get("track") or "Unknown Title"
-            artist = info.get("artist") or info.get("uploader") or "Unknown Artist"
+            if match:
+                wanted = spotify.Wanted.of(match)
+                mp3_filename = _find_on_youtube(ydl, wanted, job_tmp)
+                # Spotify's names are the label's; YouTube's are often a channel's.
+                title = wanted.title
+                artist = ", ".join(wanted.artists) or "Unknown Artist"
+            else:
+                info = ydl.extract_info(url, download=True)
+                mp3_filename = _mp3_of(ydl, info)
+                title = info.get("title") or info.get("track") or "Unknown Title"
+                artist = info.get("artist") or info.get("uploader") or "Unknown Artist"
 
             if not os.path.exists(mp3_filename):
                 raise RuntimeError(f"MP3 file was not created at {mp3_filename}")
@@ -412,6 +424,9 @@ def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url:
 
         return (True, False, "", track_hash)
 
+    except spotify.NotOnYouTube as e:
+        return (False, True, str(e), None)
+
     except Exception as e:
         err_str = str(e)
         permanent = (
@@ -424,6 +439,80 @@ def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url:
 
     finally:
         shutil.rmtree(job_tmp, ignore_errors=True)
+
+
+def _mp3_of(ydl, info) -> str:
+    return os.path.splitext(ydl.prepare_filename(info))[0] + ".mp3"
+
+
+def _find_on_youtube(ydl, wanted: "spotify.Wanted", job_tmp: str) -> str:
+    """The MP3 of the video that is the Spotify recording, downloaded with `ydl`."""
+    preview = None
+    if wanted.preview_url:
+        path = os.path.join(job_tmp, "preview.mp3")
+        res = httpx.get(wanted.preview_url, timeout=30.0)
+        res.raise_for_status()
+        with open(path, "wb") as f:
+            f.write(res.content)
+        preview = spotify.features(path)
+        os.remove(path)
+
+    query = urllib.parse.quote(wanted.query)
+    pages = {
+        # Its songs section: the labels' own uploads, with artist and length.
+        "music": f"https://music.youtube.com/search?q={query}#songs",
+        "video": f"ytsearch5:{wanted.query}",
+    }
+
+    def search(where: str) -> list:
+        flat_opts = {"extract_flat": True, "quiet": True, "no_warnings": True, "logger": _YTDLP_LOGGER, "force_ipv4": True}
+        with yt_dlp.YoutubeDL(flat_opts) as flat:
+            entries = flat.extract_info(pages[where], download=False).get("entries") or []
+        found = []
+        for entry in entries[:4]:
+            if not entry or not re.fullmatch(r"[A-Za-z0-9_-]{11}", entry.get("id") or ""):
+                continue
+            host = "music.youtube.com" if where == "music" else "www.youtube.com"
+            try:
+                i = ydl.extract_info(f"https://{host}/watch?v={entry['id']}", download=False)
+            except yt_dlp.utils.DownloadError as e:
+                log.warning("could not read candidate %s: %s", entry["id"], e)
+                continue
+            found.append({
+                "id": entry["id"],
+                "title": i.get("track") or i.get("title"),
+                "artists": i.get("artists") or ([i["artist"]] if i.get("artist") else []),
+                "channel": i.get("channel") or "",
+                "secs": i.get("duration"),
+            })
+        return found
+
+    def fetch(video_id: str) -> str:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
+        return _mp3_of(ydl, info)
+
+    candidate, path = spotify.find(wanted, search, fetch, preview)
+    log.info("spotify track %r is video %s", wanted.title, candidate["id"])
+    return path
+
+
+@app.get("/spotify/playlist")
+async def spotify_playlist(url: str, x_internal_key: Optional[str] = Header(None)):
+    return await _answer(x_internal_key, _spotify_playlist, url)
+
+
+def _spotify_playlist(url: str) -> dict:
+    # Rebuilt from its id: this service can reach the inside of the cluster.
+    list_id = spotify.playlist_id(url)
+    if not list_id:
+        raise HTTPException(status_code=400, detail="Not a Spotify playlist link")
+    try:
+        return spotify.read_playlist(list_id)
+    except urllib.error.HTTPError as e:
+        raise HTTPException(status_code=404 if e.code in (400, 404) else 502, detail="Spotify refused")
+    except ValueError:
+        # Private playlists show no tracks to the embed page.
+        raise HTTPException(status_code=404, detail="No tracks")
 
 
 @app.get("/health")
