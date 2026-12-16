@@ -44,7 +44,8 @@ use crate::staging::{self, OWNER};
 use crate::state::AppState;
 
 /// Largest request body: the `export.pdb` of a stick, or the content of a new
-/// export. A database of 10,000 tracks takes about 5 MB.
+/// export. A database of 10,000 tracks takes about 5 MB; inside an export that
+/// keeps another program's tracks it travels in base64, a third more.
 const MAX_BODY: usize = 32 * 1024 * 1024;
 
 /// Authenticated user, resolved from the `Authorization: Bearer <token>`
