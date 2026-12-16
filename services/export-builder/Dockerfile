@@ -9,7 +9,7 @@
 # dependency changes pay the cost. No runtime libssl is needed (it's static).
 
 # --- chef: toolchain + the extra build tools OpenSSL needs -------------------
-FROM rust:1.97.1-slim-bookworm AS chef
+FROM public.ecr.aws/docker/library/rust:1.97.1-slim-bookworm AS chef
 RUN apt-get update \
     && apt-get install -y --no-install-recommends perl make \
     && rm -rf /var/lib/apt/lists/*

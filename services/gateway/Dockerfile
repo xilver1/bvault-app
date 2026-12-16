@@ -7,7 +7,7 @@
 # cargo-chef still floats; pin it with --version if it ever does the same.
 
 # --- chef: shared toolchain + cargo-chef ------------------------------------
-FROM rust:1.97.1-slim-bookworm AS chef
+FROM public.ecr.aws/docker/library/rust:1.97.1-slim-bookworm AS chef
 RUN cargo install cargo-chef --locked
 WORKDIR /app
 

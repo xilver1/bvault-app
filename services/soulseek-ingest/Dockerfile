@@ -4,7 +4,7 @@
 #   docker build -f services/soulseek-ingest/Dockerfile -t <repo>/soulseek-ingest:<sha> .
 
 # --- chef -------------------------------------------------------------------
-FROM rust:1.97.1-slim-bookworm AS chef
+FROM public.ecr.aws/docker/library/rust:1.97.1-slim-bookworm AS chef
 RUN cargo install cargo-chef --locked
 WORKDIR /app
 

@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM public.ecr.aws/docker/library/python:3.11-slim
 
 # External JS runtime for YouTube nsig / challenge solving. This is separate
 # from the PO token (which comes from the sidecar); it's belt-and-suspenders for
