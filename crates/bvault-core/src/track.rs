@@ -93,6 +93,9 @@ pub enum Sound {
     Lossless,
     /// A lossy codec (`mp3`, `aac`, ...) at that many kbps.
     Lossy { codec: String, kbps: u32 },
+    /// Through Opus, then converted: worse than a 320 kbps MP3. Opus cuts at 20 kHz
+    /// whatever its bitrate, so that can't be told.
+    Opus,
     /// Too short or too quiet to tell.
     Unknown,
 }

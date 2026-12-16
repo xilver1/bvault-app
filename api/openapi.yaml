@@ -1549,7 +1549,7 @@ components:
       type: object
       required: [kind]
       properties:
-        kind: { type: string, enum: [lossless, lossy, unknown] }
+        kind: { type: string, enum: [lossless, lossy, opus, unknown], description: "`opus`: converted from Opus, worse than a 320 kbps MP3; its bitrate can't be told." }
         codec: { type: string, description: "For `lossy`: `mp3`, `aac` or `lossy`." }
         kbps: { type: integer, description: "For `lossy`: the usual MP3 rate nearest." }
     Quality:

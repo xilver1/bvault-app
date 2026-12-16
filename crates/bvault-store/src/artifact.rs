@@ -29,7 +29,8 @@ const MARKER: &str = ".complete";
 ///   the beat along the track, and the detail waveform had no colour.
 /// - 4: whether the sound is as good as the file says (`quality`). Before, it wasn't
 ///   measured.
-pub const REVISION: u32 = 4;
+/// - 5: Opus converted to MP3 at 48 kHz is told from a real 320. Before, it passed.
+pub const REVISION: u32 = 5;
 
 /// Handle to the analysis store. `root` comes from config; artifact locations
 /// are derived from the hash, so nothing anywhere records them.

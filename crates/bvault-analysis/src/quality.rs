@@ -49,6 +49,9 @@ const MUSIC_DB: f64 = -105.0;
 /// Above what a 48 kHz file can hold, in a file of more: "nothing" is this far below
 /// the treble of the music.
 const NOTHING_DB: f64 = 40.0;
+/// Opus ends every frame at 20 kHz, whatever its bitrate; LAME's 320 kbps reaches
+/// 20.4 at 48 kHz. Treble this much weaker just above 20 than just below is Opus.
+const OPUS_DROP_DB: f64 = 15.0;
 /// Bands next to the Nyquist frequency, where resamplers leave their own edge.
 const EDGE_HZ: f64 = 300.0;
 /// What reaches this high is all a 44.1 kHz recording can hold.
@@ -170,6 +173,12 @@ impl Spectrum {
         })
     }
 
+    /// Opus's wall at 20 kHz: treble up to it, and much less just above.
+    fn opus_edge(&self) -> bool {
+        let below = self.level_db(19_500.0, 19_900.0);
+        below > TREBLE_DB && below - self.level_db(20_150.0, 20_350.0) >= OPUS_DROP_DB
+    }
+
     /// The average level between two heights, as power.
     fn level_db(&self, from_hz: f64, to_hz: f64) -> f64 {
         let (db, band_hz) = self.bands();
@@ -227,6 +236,11 @@ impl Spectrum {
             quality.real_sample_rate = self.made_at();
         }
         let heard = match cutoff.and_then(sounds_like_kbps) {
+            // Only at 48 kHz, Opus's own rate: at 44.1 LAME's 320 cuts there too.
+            _ if claims.sample_rate == 48_000 && self.opus_edge() => {
+                quality.cutoff_hz = Some(20_000);
+                Sound::Opus
+            }
             Some(kbps) => Sound::Lossy {
                 codec: "mp3".into(),
                 kbps,
@@ -286,6 +300,8 @@ fn worth(sound: &Sound) -> u32 {
         Sound::Lossless => u32::MAX,
         Sound::Lossy { codec, kbps } if codec == "mp3" => *kbps,
         Sound::Lossy { kbps, .. } => kbps * 5 / 4,
+        // Two lossy steps: below 320, though how far can't be told.
+        Sound::Opus => 256,
         Sound::Unknown => 0,
     }
 }
@@ -316,6 +332,10 @@ mod tests {
     /// `None`. Made a block at a time and periodic within it, so that each block the
     /// measure looks at holds exactly that spectrum.
     fn noise(seconds: f64, level_db: impl Fn(f64) -> Option<f64>) -> Vec<f32> {
+        noise_at(seconds, level_db, RATE)
+    }
+
+    fn noise_at(seconds: f64, level_db: impl Fn(f64) -> Option<f64>, rate: u32) -> Vec<f32> {
         let inverse = FftPlanner::<f32>::new().plan_fft_inverse(SIZE);
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut random = move || {
@@ -324,12 +344,12 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 11) as f32 / (1u64 << 53) as f32
         };
-        let blocks = (seconds * RATE as f64 / SIZE as f64) as usize;
+        let blocks = (seconds * rate as f64 / SIZE as f64) as usize;
         let mut out = Vec::with_capacity(blocks * SIZE);
         for _ in 0..blocks {
             let mut bins = vec![Complex::default(); SIZE];
             for k in 1..SIZE / 2 {
-                let hz = k as f64 * RATE as f64 / SIZE as f64;
+                let hz = k as f64 * rate as f64 / SIZE as f64;
                 if let Some(db) = level_db(hz) {
                     let bin = Complex::from_polar(
                         10f32.powf(db as f32 / 20.0),
@@ -445,6 +465,31 @@ mod tests {
         );
         let from_128 = measure(&noise(20.0, cut_at(16_900.0)), FileType::Wav, 1411);
         assert_eq!(from_128.sounds_like, mp3(128));
+    }
+
+    #[test]
+    fn opus_converted_to_320_sounds_worse() {
+        // Opus's wall at 20 kHz, then LAME's own lowpass at 20.5 over what is left.
+        let opus = |hz: f64| match hz {
+            hz if hz < 20_000.0 => Some(-hz / 1000.0),
+            hz if hz < 20_500.0 => Some(-55.0),
+            _ => None,
+        };
+        let converted = measure_at(&noise_at(20.0, opus, 48_000), FileType::Mp3, 320, 48_000);
+        assert_eq!(converted.sounds_like, Sound::Opus);
+        assert_eq!(converted.reaches_320, Some(false));
+        assert_eq!(converted.cutoff_hz, Some(20_000));
+        // A real 320 at 48 kHz keeps its treble up to 20.4.
+        let real = measure_at(
+            &noise_at(20.0, cut_at(20_450.0), 48_000),
+            FileType::Mp3,
+            320,
+            48_000,
+        );
+        assert_eq!(real.sounds_like, mp3(320));
+        // At 44.1 kHz LAME's 320 cuts at 20 as well: no telling.
+        let cd = measure(&noise(20.0, opus), FileType::Mp3, 320);
+        assert_eq!(cd.sounds_like, mp3(320));
     }
 
     #[test]
