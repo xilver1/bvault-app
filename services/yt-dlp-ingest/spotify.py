@@ -48,6 +48,8 @@ class Wanted:
     artists: list
     duration_ms: int
     preview_url: Optional[str]
+    # The video already found to be it, when the user chose it.
+    video_id: Optional[str] = None
 
     @staticmethod
     def of(payload: dict) -> "Wanted":
@@ -55,7 +57,10 @@ class Wanted:
         # Only Spotify's own previews: this service can reach the inside of the cluster.
         if preview and urllib.parse.urlparse(preview).hostname != PREVIEW_HOST:
             preview = None
-        return Wanted(payload["title"], list(payload.get("artists") or []), int(payload["duration_ms"]), preview)
+        video = payload.get("video_id")
+        if video and not re.fullmatch(r"[A-Za-z0-9_-]{11}", video):
+            video = None
+        return Wanted(payload["title"], list(payload.get("artists") or []), int(payload["duration_ms"]), preview, video)
 
     @property
     def query(self) -> str:
@@ -169,14 +174,18 @@ def found_in(preview: np.ndarray, full: np.ndarray) -> float:
 
 # ---- finding it -------------------------------------------------------------------
 
-def find(wanted: Wanted, search: Callable[[str], list], fetch: Callable[[str], str], preview: Optional[np.ndarray]):
+def find(wanted: Wanted, search: Callable[[str], list], fetch: Callable[[str], str], preview: Optional[np.ndarray],
+         heard: Optional[list] = None):
     """The candidate that is the recording, and the file `fetch` left it in.
 
     `search(where)` gives candidates (dicts with id, title, artists, channel, secs)
     from "music" or "video"; `fetch(id)` downloads one and returns its path. Raises
     NotOnYouTube when every candidate was heard and none is it; a candidate that
     could not be downloaded leaves the question open, so its error is raised instead.
+    Each candidate tried goes into `heard`, with where it was found and how alike it
+    sounded (`similarity`, null without a preview) or why it couldn't be heard.
     """
+    heard = [] if heard is None else heard
     failure = None
     seen = set()
     for where in ("music", "video"):
@@ -189,8 +198,11 @@ def find(wanted: Wanted, search: Callable[[str], list], fetch: Callable[[str], s
                 path = fetch(candidate["id"])
             except Exception as e:  # noqa: BLE001 - the next one may download
                 failure = e
+                heard.append({**candidate, "where": where, "similarity": None, "error": str(e)[:200]})
                 continue
-            if preview is None or found_in(preview, features(path)) >= SAME:
+            similarity = None if preview is None else round(found_in(preview, features(path)), 3)
+            heard.append({**candidate, "where": where, "similarity": similarity})
+            if similarity is None or similarity >= SAME:
                 return candidate, path
             os.remove(path)
     if failure is not None:

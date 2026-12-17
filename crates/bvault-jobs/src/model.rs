@@ -20,6 +20,9 @@ pub enum JobKind {
     SoulseekSearch,
     /// Download one track from whoever has it, and check it is what it claims.
     SoulseekDownload,
+    /// Which YouTube video is a Spotify recording, heard against its preview.
+    /// Nothing is downloaded into the library.
+    YoutubeCheck,
 }
 
 impl JobKind {
@@ -32,6 +35,7 @@ impl JobKind {
             JobKind::YtDlpIngest => "yt_dlp_ingest",
             JobKind::SoulseekSearch => "soulseek_search",
             JobKind::SoulseekDownload => "soulseek_download",
+            JobKind::YoutubeCheck => "youtube_check",
         }
     }
 }
@@ -60,6 +64,50 @@ pub struct SpotifyTrack {
     pub duration_ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_url: Option<String>,
+    /// The video already heard to be it: downloaded without searching again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
+}
+
+/// Payload of a [`JobKind::YoutubeCheck`] job; its result is a [`YoutubeHeard`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YoutubeCheckJob {
+    pub user_id: String,
+    #[serde(rename = "match")]
+    pub wanted: SpotifyTrack,
+}
+
+/// What yt-dlp-ingest heard of the candidates for a Spotify track.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct YoutubeHeard {
+    /// The video that is the recording, if one is.
+    pub found: Option<String>,
+    #[serde(default)]
+    pub heard: Vec<YoutubeCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YoutubeCandidate {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub secs: Option<f64>,
+    /// "music" (YouTube Music's songs) or "video".
+    #[serde(default)]
+    pub r#where: Option<String>,
+    /// How alike it sounded to the preview, 0 to 1; null without one, or unheard.
+    #[serde(default)]
+    pub similarity: Option<f64>,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub kbps: Option<u32>,
+    /// Why it couldn't be heard.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Lifecycle state. Postgres enum `job_status`.

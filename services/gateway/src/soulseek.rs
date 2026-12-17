@@ -251,6 +251,7 @@ pub async fn download(
             user_id: user.id.to_string(),
             search_id: id,
             track,
+            named: None,
         };
         let job_id = st
             .queue

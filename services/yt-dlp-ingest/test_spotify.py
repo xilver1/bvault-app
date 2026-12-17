@@ -65,7 +65,7 @@ class Listening(unittest.TestCase):
 class Finding(unittest.TestCase):
     wanted = spotify.Wanted("Besos", ["Dúo"], 200_000, None)
 
-    def run_find(self, music, video, sounds, preview=True, broken=()):
+    def run_find(self, music, video, sounds, preview=True, broken=(), heard=None):
         fetched = []
 
         def fetch(vid):
@@ -82,7 +82,7 @@ class Finding(unittest.TestCase):
             real_remove = spotify.os.remove
             spotify.os.remove = removed.append
             try:
-                return spotify.find(self.wanted, lambda where: {"music": music, "video": video}[where], fetch, p), fetched
+                return spotify.find(self.wanted, lambda where: {"music": music, "video": video}[where], fetch, p, heard), fetched
             finally:
                 spotify.os.remove = real_remove
         finally:
@@ -103,6 +103,21 @@ class Finding(unittest.TestCase):
         (found, _), fetched = self.run_find(music, video, {"cover": song(8), "clip": song(7)})
         self.assertEqual(found["id"], "clip")
         self.assertEqual(fetched, ["cover", "clip"])
+
+    def test_what_was_heard_is_told(self):
+        heard = []
+        music = [self.cand("cover"), self.cand("broken")]
+        video = [self.cand("clip", "Besos (Video Oficial)", 215, "DuoVEVO")]
+        self.run_find(music, video, {"cover": song(8), "clip": song(7)}, broken={"broken"}, heard=heard)
+        self.assertEqual([(h["id"], h["where"]) for h in heard], [("cover", "music"), ("broken", "music"), ("clip", "video")])
+        self.assertLess(heard[0]["similarity"], spotify.SAME)
+        self.assertIn("403", heard[1]["error"])
+        self.assertGreater(heard[2]["similarity"], spotify.SAME)
+
+    def test_a_chosen_video_is_named_and_kept_only_if_it_is_a_video_id(self):
+        base = {"title": "x", "artists": ["y"], "duration_ms": 1}
+        self.assertEqual(spotify.Wanted.of({**base, "video_id": "dQw4w9WgXcQ"}).video_id, "dQw4w9WgXcQ")
+        self.assertIsNone(spotify.Wanted.of({**base, "video_id": "../../etc"}).video_id)
 
     def test_nothing_sounding_the_same_means_it_is_not_there(self):
         with self.assertRaises(spotify.NotOnYouTube):

@@ -122,6 +122,16 @@ pub struct SoulseekDownloadJob {
     /// The search it was chosen from: with `track.id`, what the user preferred.
     pub search_id: i64,
     pub track: FoundTrack,
+    /// How to call it in the library instead of `track`'s own name: Spotify's,
+    /// for a track imported from a playlist there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<Named>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Named {
+    pub title: String,
+    pub artist: Option<String>,
 }
 
 #[cfg(test)]

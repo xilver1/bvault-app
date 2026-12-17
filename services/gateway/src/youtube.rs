@@ -67,16 +67,16 @@ pub async fn playlist(
 /// from YouTube, a track at a time, as `ingest_batch` downloads.
 #[derive(Serialize, Deserialize)]
 pub struct SpotifyPlaylist {
-    title: String,
-    tracks: Vec<SpotifyPlaylistTrack>,
+    pub(crate) title: String,
+    pub(crate) tracks: Vec<SpotifyPlaylistTrack>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct SpotifyPlaylistTrack {
     /// Spotify's id of the track.
-    id: String,
+    pub(crate) id: String,
     #[serde(flatten)]
-    track: SpotifyTrack,
+    pub(crate) track: SpotifyTrack,
 }
 
 pub async fn spotify_playlist(
@@ -118,7 +118,7 @@ pub async fn my_playlists(
 }
 
 /// GET `route` from yt-dlp-ingest on behalf of `user`.
-async fn ask<T: DeserializeOwned>(
+pub(crate) async fn ask<T: DeserializeOwned>(
     st: &AppState,
     user: &AuthUser,
     route: &'static str,
@@ -312,8 +312,19 @@ pub async fn file_when_done(
     job_id: i64,
     playlists: &[Uuid],
 ) -> ApiResult<()> {
+    file_when_done_at(st, user_id, job_id, playlists, None).await
+}
+
+/// As [`file_when_done`], taking its place in the playlists at `at`, not now.
+pub async fn file_when_done_at(
+    st: &AppState,
+    user_id: Uuid,
+    job_id: i64,
+    playlists: &[Uuid],
+    at: Option<DateTime<Utc>>,
+) -> ApiResult<()> {
     st.meta
-        .add_job_playlists(user_id, job_id, playlists)
+        .add_job_playlists(user_id, job_id, playlists, at)
         .await?;
     // The job may be an earlier request's, finished just before the line above:
     // report_job then found no playlists, so it falls to us.

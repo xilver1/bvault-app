@@ -31,6 +31,13 @@ impl From<bvault_meta::Error> for GatewayError {
     }
 }
 
+/// Queries written in the gateway itself, such as those of Spotify imports.
+impl From<sqlx::Error> for GatewayError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Internal(format!("database: {e}"))
+    }
+}
+
 impl From<bvault_jobs::Error> for GatewayError {
     fn from(e: bvault_jobs::Error) -> Self {
         Self::Jobs(e)

@@ -390,15 +390,18 @@ impl Meta {
         user_id: Uuid,
         job_id: i64,
         playlist_ids: &[Uuid],
+        at: Option<DateTime<Utc>>,
     ) -> Result<()> {
         sqlx::query(
-            "insert into job_playlists (job_id, playlist_id)
-             select $1, id from playlists where user_id = $2 and id = any($3)
+            "insert into job_playlists (job_id, playlist_id, filed_at)
+             select $1, id, coalesce($4, clock_timestamp())
+             from playlists where user_id = $2 and id = any($3)
              on conflict do nothing",
         )
         .bind(job_id)
         .bind(user_id)
         .bind(playlist_ids)
+        .bind(at)
         .execute(&self.pool)
         .await?;
         Ok(())

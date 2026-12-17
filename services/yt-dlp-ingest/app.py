@@ -182,6 +182,7 @@ async def startup_event():
 
     # Start a single claim loop that manages concurrency internally
     asyncio.create_task(claim_worker_loop())
+    asyncio.create_task(check_worker_loop())
 
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://gateway.bvault-prod.svc.cluster.local:8080")
 INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "")
@@ -298,7 +299,8 @@ async def claim_worker_loop():
                 await asyncio.sleep(5)
 
 
-def _report_job(job_id: int, user_id: str, gateway_url: str, ok: bool, error: Optional[str] = None, track_hash: Optional[str] = None):
+def _report_job(job_id: int, user_id: str, gateway_url: str, ok: bool, error: Optional[str] = None, track_hash: Optional[str] = None,
+                result: Optional[dict] = None):
     """Flip the job's terminal state on the gateway (which owns the DB)."""
     try:
         url = f"{gateway_url.rstrip('/')}/internal/jobs/{job_id}"
@@ -306,7 +308,8 @@ def _report_job(job_id: int, user_id: str, gateway_url: str, ok: bool, error: Op
         if INTERNAL_API_KEY:
             headers["X-Internal-Key"] = INTERNAL_API_KEY
         # The hash lets clients go from their download to the track it became.
-        result = {"hash": track_hash} if track_hash else None
+        if track_hash:
+            result = {"hash": track_hash}
         httpx.post(url, json={"ok": ok, "error": error, "result": result}, headers=headers, timeout=30.0)
     except Exception:
         log.exception("failed to report job %s", job_id)
@@ -441,12 +444,95 @@ def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url:
         shutil.rmtree(job_tmp, ignore_errors=True)
 
 
+# ---- which video a Spotify track is, before anything is downloaded ----------------
+
+CHECKS_AT_ONCE = int(os.getenv("CHECKS_AT_ONCE", "2"))
+
+
+async def check_worker_loop():
+    """Claims youtube_check jobs: for a Spotify track, which video is the recording."""
+    claim_url = f"{GATEWAY_URL.rstrip('/')}/internal/jobs/claim"
+    headers = {"X-Internal-Key": INTERNAL_API_KEY} if INTERNAL_API_KEY else {}
+    running = asyncio.Semaphore(CHECKS_AT_ONCE)
+
+    async def handle(job):
+        try:
+            payload = job["payload"]
+            with tracer.start_as_current_span("youtube-check-job", attributes={"job.id": job["id"]}):
+                for attempt in range(3):
+                    outcome = await to_thread.run_sync(check_once, payload["match"], job["id"])
+                    if outcome is not None:
+                        _report_job(job["id"], payload["user_id"], GATEWAY_URL, ok=True, result=outcome)
+                        return
+                    await asyncio.sleep(random.uniform(5, 30) * (attempt + 1))
+                _report_job(job["id"], payload["user_id"], GATEWAY_URL, ok=False, error="YouTube could not be heard")
+        finally:
+            running.release()
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        while True:
+            await running.acquire()
+            try:
+                res = await client.post(claim_url, json={"kind": "youtube_check", "lease_secs": 1800}, headers=headers)
+                if res.status_code == 204:
+                    running.release()
+                    await asyncio.sleep(5)
+                    continue
+                res.raise_for_status()
+                asyncio.create_task(handle(res.json()))
+            except Exception:
+                log.exception("could not claim a check")
+                running.release()
+                await asyncio.sleep(5)
+
+
+def check_once(match: dict, job_id: int) -> Optional[dict]:
+    """What was heard, and the video that is the recording if one is. None: try again later."""
+    job_tmp = os.path.join(tempfile.gettempdir(), f"ytcheck-{job_id}-{uuid.uuid4().hex[:8]}")
+    os.makedirs(job_tmp, exist_ok=True)
+    heard = []
+    try:
+        opts = {
+            "force_ipv4": True,
+            # Heard, not kept: the audio as YouTube has it, without converting it.
+            "format": "bestaudio/best",
+            "outtmpl": "%(id)s.%(ext)s",
+            "paths": {"home": job_tmp, "temp": job_tmp},
+            "quiet": False, "no_warnings": False, "noprogress": True, "logger": _YTDLP_LOGGER,
+            "impersonate": ImpersonateTarget.from_str("chrome"),
+            "extractor_args": {"youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]}},
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            try:
+                candidate, path = _find_on_youtube(ydl, spotify.Wanted.of(match), job_tmp, heard, convert=False)
+                found = candidate["id"]
+            except spotify.NotOnYouTube:
+                found = None
+        return {"found": found, "heard": heard}
+    except Exception as e:  # noqa: BLE001 - YouTube refusing for now
+        log.warning("check %s failed: %s", job_id, e)
+        return None
+    finally:
+        shutil.rmtree(job_tmp, ignore_errors=True)
+
+
 def _mp3_of(ydl, info) -> str:
     return os.path.splitext(ydl.prepare_filename(info))[0] + ".mp3"
 
 
-def _find_on_youtube(ydl, wanted: "spotify.Wanted", job_tmp: str) -> str:
-    """The MP3 of the video that is the Spotify recording, downloaded with `ydl`."""
+def _find_on_youtube(ydl, wanted: "spotify.Wanted", job_tmp: str, heard: Optional[list] = None, convert: bool = True):
+    """The MP3 of the video that is the Spotify recording, downloaded with `ydl`.
+
+    With `convert` false, the candidate and the file as downloaded, unconverted.
+    """
+    def fetch(video_id: str) -> str:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
+        return _mp3_of(ydl, info) if convert else ydl.prepare_filename(info)
+
+    if wanted.video_id:
+        # Already heard, and chosen: only to be downloaded.
+        return fetch(wanted.video_id)
+
     preview = None
     if wanted.preview_url:
         path = os.path.join(job_tmp, "preview.mp3")
@@ -484,16 +570,15 @@ def _find_on_youtube(ydl, wanted: "spotify.Wanted", job_tmp: str) -> str:
                 "artists": i.get("artists") or ([i["artist"]] if i.get("artist") else []),
                 "channel": i.get("channel") or "",
                 "secs": i.get("duration"),
+                # The sound as YouTube has it: what a download is made from.
+                "codec": i.get("acodec"),
+                "kbps": round(i["abr"]) if i.get("abr") else None,
             })
         return found
 
-    def fetch(video_id: str) -> str:
-        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
-        return _mp3_of(ydl, info)
-
-    candidate, path = spotify.find(wanted, search, fetch, preview)
+    candidate, path = spotify.find(wanted, search, fetch, preview, heard)
     log.info("spotify track %r is video %s", wanted.title, candidate["id"])
-    return path
+    return path if convert else (candidate, path)
 
 
 @app.get("/spotify/playlist")

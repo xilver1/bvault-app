@@ -10,7 +10,7 @@ use reqwest::{RequestBuilder, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use bvault_jobs::FoundTrack;
+use bvault_jobs::{FoundTrack, Named};
 
 pub struct Gateway {
     http: reqwest::Client,
@@ -38,7 +38,14 @@ impl Gateway {
     }
 
     /// Returns the hash the track is known by.
-    pub async fn upload(&self, user_id: &str, track: &FoundTrack, file: &Path) -> Result<String> {
+    /// Called as `named` says if it is there, else as `track` is.
+    pub async fn upload(
+        &self,
+        user_id: &str,
+        track: &FoundTrack,
+        named: Option<&Named>,
+        file: &Path,
+    ) -> Result<String> {
         #[derive(Deserialize)]
         struct Uploaded {
             hash: String,
@@ -47,9 +54,13 @@ impl Gateway {
         let content = tokio::fs::File::open(file).await?;
         let size = content.metadata().await?.len();
         // In this order: the gateway takes the fields as they come.
-        let mut form = Form::new().text("title", track.display_title());
-        if let Some(artist) = &track.artist {
-            form = form.text("artist", artist.clone());
+        let (title, artist) = match named {
+            Some(named) => (named.title.clone(), named.artist.clone()),
+            None => (track.display_title(), track.artist.clone()),
+        };
+        let mut form = Form::new().text("title", title);
+        if let Some(artist) = artist {
+            form = form.text("artist", artist);
         }
         // Only the extension of the name is used, and theirs could be anything.
         let part = Part::stream_with_length(content, size).file_name(format!(

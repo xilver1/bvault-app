@@ -538,6 +538,7 @@ dependencies = [
  "bvault-analysis",
  "bvault-jobs",
  "bvault-telemetry",
+ "chrono",
  "clap",
  "futures-util",
  "reqwest 0.12.28",

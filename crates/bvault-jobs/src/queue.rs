@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use tracing::Instrument;
@@ -43,6 +44,53 @@ impl Queue {
         .fetch_optional(&self.pool)
         .await?;
         Ok(job)
+    }
+
+    /// Give a claimed job back, to be claimed again no sooner than `after` from now:
+    /// what it needs isn't there yet. `why` is kept as its last error meanwhile.
+    pub async fn postpone(&self, job_id: i64, after: Duration, why: &str) -> Result<()> {
+        sqlx::query(
+            r#"
+            update jobs
+            set status = 'pending', locked_until = null, last_error = $3,
+                run_after = now() + make_interval(secs => $2), updated_at = now()
+            where id = $1
+            "#,
+        )
+        .bind(job_id)
+        .bind(after.as_secs() as f64)
+        .bind(why)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// When a postponed job may be claimed again; None if it isn't waiting.
+    pub async fn waiting_until(&self, job_ids: &[i64]) -> Result<HashMap<i64, DateTime<Utc>>> {
+        let rows: Vec<(i64, DateTime<Utc>)> = sqlx::query_as(
+            "select id, run_after from jobs
+             where id = any($1) and status = 'pending' and run_after > now()",
+        )
+        .bind(job_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// The jobs with these ids, by id; ids with none are left out.
+    pub async fn get_many(&self, job_ids: &[i64]) -> Result<HashMap<i64, Job>> {
+        let jobs = sqlx::query_as::<_, Job>(
+            r#"
+            select id, kind, dedup_key, payload, status, attempts,
+                   max_attempts, locked_until, last_error, created_at, finished_at,
+                   traceparent, result
+            from jobs where id = any($1)
+            "#,
+        )
+        .bind(job_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(jobs.into_iter().map(|job| (job.id, job)).collect())
     }
 
     /// Terminally park a job as `dead` — for work executed outside the worker
@@ -150,6 +198,7 @@ impl Queue {
                 where kind = $1
                   and (status = 'pending' or status = 'failed'
                        or (status = 'running' and locked_until < now()))
+                  and (run_after is null or run_after <= now())
                 order by created_at
                 for update skip locked
                 limit 1

@@ -16,7 +16,7 @@ use bvault_store::{ArtifactStore, RawStore};
 
 use crate::error::{ApiResult, GatewayError};
 use crate::state::AppState;
-use crate::{audio, marks, sessions, soulseek, youtube};
+use crate::{audio, imports, marks, sessions, soulseek, youtube};
 
 /// Audio uploads are large (lossless DJ files, not just mp3), so the upload
 /// route opts out of axum's 2 MiB default. Other routes keep the small default.
@@ -70,6 +70,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ingest/ytdlp/completed", get(completed_ytdlp))
         .route("/downloads", get(list_downloads))
         .route("/downloads/{id}/retry", post(retry_download))
+        .route("/downloads/{id}/cancel", post(cancel_download))
         .route(
             "/soulseek/searches",
             get(soulseek::list_searches).post(soulseek::start_search),
@@ -83,6 +84,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ytdlp/playlist", get(youtube::playlist))
         .route("/ytdlp/my-playlists", get(youtube::my_playlists))
         .route("/spotify/playlist", get(youtube::spotify_playlist))
+        .route("/imports", get(imports::list).post(imports::start))
+        .route("/imports/{id}", get(imports::view))
+        .route("/imports/{id}/tracks/{position}", get(imports::options))
+        .route("/imports/{id}/plan", post(imports::plan))
         .route("/jobs/{id}", get(get_job))
         .route("/internal/jobs/{id}", post(report_job))
         .route("/internal/jobs/claim", post(claim_job))
@@ -1165,6 +1170,10 @@ struct DownloadView {
     playlists: Vec<PlaylistRef>,
     created_at: DateTime<Utc>,
     finished_at: Option<DateTime<Utc>>,
+    /// A Soulseek file nobody has sent yet: when it is asked for again.
+    waiting_until: Option<DateTime<Utc>>,
+    /// Times it has been tried.
+    attempts: i32,
 }
 
 #[derive(Serialize)]
@@ -1208,6 +1217,7 @@ async fn downloads(
         .await?;
 
     let ids: Vec<i64> = jobs.iter().map(|j| j.id).collect();
+    let waiting = st.queue.waiting_until(&ids).await?;
     let mut playlists: HashMap<i64, Vec<PlaylistRef>> = HashMap::new();
     for (job_id, id, name) in st.meta.job_playlists(user.id, &ids).await? {
         playlists
@@ -1232,7 +1242,14 @@ async fn downloads(
         .map(|job| {
             let (source, url, title) = if job.kind == JobKind::SoulseekDownload {
                 let asked: SoulseekDownloadJob = payload_of(&job)?;
-                ("soulseek", None, Some(asked.track.display_title()))
+                let title = match asked.named {
+                    Some(named) => match named.artist {
+                        Some(artist) => format!("{artist} - {}", named.title),
+                        None => named.title,
+                    },
+                    None => asked.track.display_title(),
+                };
+                ("soulseek", None, Some(title))
             } else {
                 let asked: YtDlpIngestJob = payload_of(&job)?;
                 ("youtube", Some(asked.url), asked.title)
@@ -1248,6 +1265,8 @@ async fn downloads(
                 playlists: playlists.remove(&job.id).unwrap_or_default(),
                 created_at: job.created_at,
                 finished_at: job.finished_at,
+                waiting_until: waiting.get(&job.id).copied(),
+                attempts: job.attempts,
                 error: job.last_error,
             })
         })
@@ -1291,6 +1310,30 @@ async fn retry_download(
         status: "accepted".into(),
     }))
 }
+
+/// Stop a download that hasn't started, such as one waiting for a Soulseek user.
+async fn cancel_download(
+    user: AuthUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let job = st
+        .queue
+        .get(id)
+        .await?
+        .filter(|job| DOWNLOADS.contains(&job.kind) && job_owned_by(job, &user))
+        .ok_or(GatewayError::NotFound)?;
+    if job.status != JobStatus::Pending {
+        return Err(GatewayError::BadRequest(
+            "only a download that hasn't started can be cancelled".into(),
+        ));
+    }
+    st.queue.mark_dead(id, CANCELLED).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The error of a cancelled download; clients tell it by this first word.
+pub(crate) const CANCELLED: &str = "cancelled";
 
 /// Content hash of the track a succeeded download left in the library.
 pub(crate) fn produced_hash(job: &Job) -> Option<&str> {

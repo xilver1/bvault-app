@@ -538,7 +538,7 @@ async fn asking_twice_downloads_once_and_serves_both_playlists(pool: PgPool) {
     let late_id = late.parse().unwrap();
     s.state
         .meta
-        .add_job_playlists(user, job, &[late_id])
+        .add_job_playlists(user, job, &[late_id], None)
         .await
         .unwrap();
     s.state
@@ -1199,9 +1199,19 @@ async fn fake_youtube() -> String {
                 .into_response()
         }
     }
+    async fn spotify() -> Json<Value> {
+        let track = |id: char, title: &str, ms: u32| {
+            json!({"id": id.to_string().repeat(22), "title": title, "artists": ["Dúo"],
+                   "duration_ms": ms, "preview_url": "https://p.scdn.co/mp3-preview/x"})
+        };
+        Json(json!({"title": "Perreo", "tracks": [
+            track('a', "Uno", 200_000), track('b', "Dos", 180_000), track('c', "Tres", 220_000)
+        ]}))
+    }
     let app = Router::new()
         .route("/playlist", get(playlist))
-        .route("/my-playlists", get(mine));
+        .route("/my-playlists", get(mine))
+        .route("/spotify/playlist", get(spotify));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1245,7 +1255,218 @@ async fn youtube_playlists_are_read_as_the_user(pool: PgPool) {
     assert_eq!(cookies().await["status"], "expired");
 }
 
+// ---- Spotify imports ----------------------------------------------------------
+
+/// A words search's result with one recording: `path`, in `format` at `kbps`, `secs` long.
+fn on_soulseek(path: &str, format: &str, kbps: u32, secs: u32) -> Value {
+    json!({"steps": [{"query": "q", "files": 3}], "tracks": [{"id": 1, "title": "x", "meets_request": true,
+        "files": [{"username": "u", "path": path, "size": 9_000_000, "format": format, "kbps": kbps,
+                   "duration_secs": secs, "free_slot": true, "queue": 0, "speed": 1}]}]})
+}
+
+/// What yt-dlp-ingest heard: `found` is the recording, unless null.
+fn heard_on_youtube(video: &str, similarity: f64, found: bool) -> Value {
+    json!({"found": if found { json!(video) } else { Value::Null },
+           "heard": [{"id": video, "title": "t", "channel": "Dúo - Topic", "secs": 200.0, "where": "music",
+                      "similarity": similarity, "codec": "opus", "kbps": 160}]})
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_spotify_import_suggests_and_downloads_only_the_confirmed_plan(pool: PgPool) {
+    let s = Server::with_youtube(pool, &fake_youtube().await);
+    let user = s.user("dj").await;
+    let body = json!({"url": "https://open.spotify.com/playlist/37i9dQZF1DX6J5NfMJS675?si=x"});
+    let (status, started) = s.call(user, "POST", "/imports", Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!("/imports/{}", started["id"].as_str().unwrap());
+
+    let (_, view) = s.get(user, &path).await;
+    assert_eq!(view["title"], "Perreo");
+    assert_eq!(view["youtube"], json!({"done": 0, "good": 0, "of": 3}));
+    assert_eq!(view["tracks"][0]["youtube"]["state"], "searching");
+    assert_eq!(view["tracks"][0]["soulseek"]["state"], "searching");
+
+    // Both questions are answered, track by track, in order.
+    let heard = [
+        heard_on_youtube("aaaaaaaaaaa", 0.99, true),
+        heard_on_youtube("bbbbbbbbbbb", 0.98, true),
+        heard_on_youtube("ccccccccccc", 0.81, false),
+    ];
+    for answer in heard {
+        let job = s.claim(JobKind::YoutubeCheck).await;
+        assert!(job.payload.0["match"]["preview_url"].is_string());
+        s.state.queue.complete_with(job.id, &answer).await.unwrap();
+    }
+    let found = [
+        on_soulseek("Music\\Dúo\\Uno.flac", "flac", 0, 200),
+        on_soulseek("Music\\Dúo\\Dos.mp3", "mp3", 192, 180),
+        on_soulseek("Music\\Dúo\\Tres (Remix).mp3", "mp3", 320, 245),
+    ];
+    for answer in found {
+        let job = s.claim(JobKind::SoulseekSearch).await;
+        assert_eq!(job.payload.0["mode"], "words");
+        s.state.queue.complete_with(job.id, &answer).await.unwrap();
+    }
+    let (_, view) = s.get(user, &path).await;
+    assert_eq!(view["youtube"], json!({"done": 3, "good": 2, "of": 3}));
+    assert_eq!(view["soulseek"], json!({"done": 3, "good": 1, "of": 3}));
+    let lanes: Vec<(&Value, &Value, &Value)> = view["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                &t["youtube"]["state"],
+                &t["soulseek"]["state"],
+                &t["suggested"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        lanes,
+        [
+            (&json!("found"), &json!("found"), &json!("soulseek")),
+            (&json!("found"), &json!("weak"), &json!("youtube")),
+            (&json!("not_found"), &json!("weak"), &Value::Null),
+        ]
+    );
+    assert_eq!(view["tracks"][2]["youtube"]["similarity"], 0.81);
+    assert_eq!(
+        view["tracks"][2]["soulseek"]["option"]["same_length"],
+        false
+    );
+    let (_, options) = s.get(user, &format!("{path}/tracks/2")).await;
+    assert_eq!(column(&options["youtube"], "id"), ["ccccccccccc"]);
+    assert_eq!(options["soulseek"][0]["duration_secs"], 245);
+    assert_eq!(
+        s.downloads(user).await,
+        json!([]),
+        "nothing until the plan is confirmed"
+    );
+
+    // Only candidates that were heard, and options that were found.
+    let plan = format!("{path}/plan");
+    let wrong =
+        json!({"choices": [{"source": "youtube", "position": 2, "video_id": "zzzzzzzzzzz"}]});
+    assert_eq!(
+        s.call(user, "POST", &plan, Some(wrong)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let choices = json!({"playlist_name": "Perreo 2000", "choices": [
+        {"source": "soulseek", "position": 0, "option": 1},
+        {"source": "youtube", "position": 1, "video_id": "bbbbbbbbbbb"},
+    ]});
+    let (status, accepted) = s.call(user, "POST", &plan, Some(choices)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(accepted["queued"], 2);
+
+    // Whichever finishes first, the playlist keeps Spotify's order.
+    let youtube = s.claim(JobKind::YtDlpIngest).await;
+    assert_eq!(youtube.payload.0["match"]["video_id"], "bbbbbbbbbbb");
+    s.track(user, "bb22", "Dos").await;
+    s.report(
+        user,
+        youtube.id,
+        json!({"ok": true, "result": {"hash": "bb22"}}),
+    )
+    .await;
+    let soulseek = s.claim(JobKind::SoulseekDownload).await;
+    assert_eq!(
+        soulseek.payload.0["named"],
+        json!({"title": "Uno", "artist": "Dúo"})
+    );
+    s.track(user, "aa11", "Uno").await;
+    s.report(
+        user,
+        soulseek.id,
+        json!({"ok": true, "result": {"hash": "aa11"}}),
+    )
+    .await;
+    let members = format!(
+        "/playlists/{}/tracks",
+        accepted["playlist_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        column(&s.get(user, &members).await.1, "hash"),
+        ["aa11", "bb22"]
+    );
+
+    // Imported again, what is here is known, and YouTube isn't asked twice.
+    let (_, again) = s.call(user, "POST", "/imports", Some(body)).await;
+    let (_, view) = s
+        .get(user, &format!("/imports/{}", again["id"].as_str().unwrap()))
+        .await;
+    let owned: Vec<&Value> = view["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["owned"])
+        .collect();
+    assert_eq!(owned, [&json!(true), &json!(true), &json!(false)]);
+    assert_eq!(view["youtube"]["done"], 3);
+}
+
 // ---- Soulseek ------------------------------------------------------------------
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_download_nobody_sent_waits_and_can_be_cancelled(pool: PgPool) {
+    let s = Server::new(pool);
+    let user = s.user("dj").await;
+    let id = s.search(user, "algo de Ana").await;
+    s.state
+        .queue
+        .complete_with(id, &found_on_soulseek())
+        .await
+        .unwrap();
+    let body = json!({"track_ids": [1]});
+    s.call(
+        user,
+        "POST",
+        &format!("/soulseek/searches/{id}/downloads"),
+        Some(body),
+    )
+    .await;
+    let job = s.claim(JobKind::SoulseekDownload).await;
+    s.state
+        .queue
+        .postpone(
+            job.id,
+            Duration::from_secs(1800),
+            "waiting: no_source: 2 tried",
+        )
+        .await
+        .unwrap();
+
+    let downloads = s.get(user, "/downloads?limit=10").await.1;
+    assert_eq!(downloads[0]["status"], "pending");
+    assert!(downloads[0]["waiting_until"].is_string());
+    assert_eq!(downloads[0]["attempts"], 1);
+    let lease = Duration::from_secs(60);
+    assert!(
+        s.state
+            .queue
+            .claim(JobKind::SoulseekDownload, lease)
+            .await
+            .unwrap()
+            .is_none(),
+        "not before its time"
+    );
+
+    let cancel = format!("/downloads/{}/cancel", job.id);
+    assert_eq!(
+        s.call(user, "POST", &cancel, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let downloads = s.get(user, "/downloads?limit=10").await.1;
+    assert_eq!(downloads[0]["status"], "dead");
+    assert_eq!(downloads[0]["error"], "cancelled");
+    assert_eq!(
+        s.call(user, "POST", &cancel, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
 
 /// What soulseek-ingest leaves after a search.
 fn found_on_soulseek() -> Value {

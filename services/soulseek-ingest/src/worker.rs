@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use chrono::Utc;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::time::sleep;
 use tracing::{error, field::Empty, info, info_span, warn, Instrument, Span};
@@ -13,7 +14,7 @@ use bvault_jobs::{
 };
 
 use crate::agent::{Progress, Searcher};
-use crate::download::{Downloader, Patience};
+use crate::download::{Downloader, Failure, Patience};
 use crate::gateway::Gateway;
 
 const LEASE: Duration = Duration::from_secs(300);
@@ -24,6 +25,10 @@ const SEARCHES_AT_ONCE: usize = 2;
 /// Most of them do nothing but wait in someone's queue. The disk is the limit: each
 /// file can be of 200 MB.
 const DOWNLOADS_AT_ONCE: usize = 16;
+/// A file nobody sent is asked for again this often…
+const TRY_AGAIN: Duration = Duration::from_secs(30 * 60);
+/// …for this many days from when it was chosen.
+const WAIT_DAYS: i64 = 7;
 
 pub struct Worker {
     pub queue: Queue,
@@ -165,13 +170,29 @@ impl Worker {
         };
         let outcome = async {
             let file = downloader.get(&asked.track, &folder).await?;
-            let uploading = self.gateway.upload(&asked.user_id, &asked.track, &file);
+            let uploading =
+                self.gateway
+                    .upload(&asked.user_id, &asked.track, asked.named.as_ref(), &file);
             let hash = uploading.await?;
             let reporting = self.gateway.report(&asked.user_id, job.id, &hash);
             reporting.await
         }
         .await;
         let _ = tokio::fs::remove_dir_all(&directory).await;
+        if let Err(e) = &outcome {
+            // Nobody sent it, or the server isn't on Soulseek: someone may be later.
+            let waits = matches!(
+                e.downcast_ref::<Failure>(),
+                Some(Failure::NoSource(_) | Failure::Offline)
+            );
+            if waits && Utc::now() - job.created_at < chrono::Duration::days(WAIT_DAYS) {
+                self.queue
+                    .postpone(job.id, TRY_AGAIN, &format!("waiting: {e}"))
+                    .await?;
+                info!(job = job.id, "nobody sent it; trying again later");
+                return Ok(());
+            }
+        }
         outcome?;
         info!(job = job.id, "downloaded");
         Ok(())

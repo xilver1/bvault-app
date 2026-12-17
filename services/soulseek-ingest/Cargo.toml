@@ -23,6 +23,7 @@ reqwest = { workspace = true }
 rustfft = { workspace = true }
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }
+chrono = "0.4"
 # The kubelet's probe, and the stand-in for slskd that tests and `evaluate` search.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "multipart"] }
 
