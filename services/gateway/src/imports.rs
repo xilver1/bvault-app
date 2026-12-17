@@ -605,7 +605,7 @@ fn words(text: &str) -> HashSet<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty() && !["feat", "ft", "the", "a", "y", "de", "la", "el"].contains(w))
-        .map(|w| fold_accents(w))
+        .map(fold_accents)
         .collect()
 }
 
