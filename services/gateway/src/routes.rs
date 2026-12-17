@@ -1174,6 +1174,8 @@ struct DownloadView {
     waiting_until: Option<DateTime<Utc>>,
     /// Times it has been tried.
     attempts: i32,
+    /// The Spotify import it was chosen in, where another option can be chosen.
+    import: Option<imports::ImportRef>,
 }
 
 #[derive(Serialize)]
@@ -1218,6 +1220,7 @@ async fn downloads(
 
     let ids: Vec<i64> = jobs.iter().map(|j| j.id).collect();
     let waiting = st.queue.waiting_until(&ids).await?;
+    let mut chosen_in = imports::of_downloads(st, user, &ids).await?;
     let mut playlists: HashMap<i64, Vec<PlaylistRef>> = HashMap::new();
     for (job_id, id, name) in st.meta.job_playlists(user.id, &ids).await? {
         playlists
@@ -1267,6 +1270,7 @@ async fn downloads(
                 finished_at: job.finished_at,
                 waiting_until: waiting.get(&job.id).copied(),
                 attempts: job.attempts,
+                import: chosen_in.remove(&job.id),
                 error: job.last_error,
             })
         })

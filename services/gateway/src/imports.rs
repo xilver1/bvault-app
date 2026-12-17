@@ -930,6 +930,34 @@ async fn file_owned(
     Ok(filed)
 }
 
+/// Where a download was chosen.
+#[derive(Serialize)]
+pub struct ImportRef {
+    id: Uuid,
+    position: i32,
+}
+
+/// The import and track each of these downloads was chosen for, by job id.
+pub async fn of_downloads(
+    st: &AppState,
+    user: &AuthUser,
+    job_ids: &[i64],
+) -> ApiResult<HashMap<i64, ImportRef>> {
+    let rows: Vec<(i64, Uuid, i32)> = sqlx::query_as(
+        "select t.download_job, t.import_id, t.position
+         from spotify_import_tracks t join spotify_imports i on i.id = t.import_id
+         where i.user_id = $1 and t.download_job = any($2)",
+    )
+    .bind(user.id)
+    .bind(job_ids)
+    .fetch_all(st.meta.pool())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(job, id, position)| (job, ImportRef { id, position }))
+        .collect())
+}
+
 fn bad(why: &str) -> GatewayError {
     GatewayError::BadRequest(why.into())
 }

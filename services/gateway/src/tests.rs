@@ -1383,6 +1383,16 @@ async fn a_spotify_import_suggests_and_downloads_only_the_confirmed_plan(pool: P
         json!({"ok": true, "result": {"hash": "aa11"}}),
     )
     .await;
+    // Each download says where it was chosen, to choose again from there.
+    let downloads = s.get(user, "/downloads?limit=10").await.1;
+    let mut chosen_in: Vec<i64> = downloads
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["import"]["position"].as_i64().unwrap())
+        .collect();
+    chosen_in.sort();
+    assert_eq!(chosen_in, [0, 1]);
     let members = format!(
         "/playlists/{}/tracks",
         accepted["playlist_id"].as_str().unwrap()
