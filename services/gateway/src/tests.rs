@@ -87,6 +87,14 @@ impl Server {
             .unwrap();
     }
 
+    /// The database's clock, which sessions expire by: Docker's may lag this machine's.
+    async fn db_now(&self) -> chrono::DateTime<chrono::Utc> {
+        sqlx::query_scalar("select now()")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
     /// How many analyses are waiting for a worker.
     async fn analyses_requested(&self) -> i64 {
         let counts = self.state.queue.counts(JobKind::Analysis).await.unwrap();
@@ -853,10 +861,11 @@ async fn a_session_in_use_does_not_expire(pool: PgPool) {
     };
     let remaining = || async {
         let (status, me) = s.send_json(&token, "GET", "/auth/me").await;
+        let now = s.db_now().await;
         (status == StatusCode::OK).then(|| {
             let expires: chrono::DateTime<chrono::Utc> =
                 me["expires_at"].as_str().unwrap().parse().unwrap();
-            (expires - chrono::Utc::now()).num_seconds()
+            (expires - now).num_seconds()
         })
     };
 
@@ -885,7 +894,7 @@ async fn no_session_outlives_a_year(pool: PgPool) {
     let (_, me) = s.send_json(&token, "GET", "/auth/me").await;
     let expires: chrono::DateTime<chrono::Utc> =
         me["expires_at"].as_str().unwrap().parse().unwrap();
-    assert!((8..=10).contains(&(expires - chrono::Utc::now()).num_seconds()));
+    assert!((8..=10).contains(&(expires - s.db_now().await).num_seconds()));
 }
 
 #[sqlx::test]

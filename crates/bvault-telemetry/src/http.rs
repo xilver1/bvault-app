@@ -3,16 +3,17 @@
 //! Drop-in pieces for `tower_http`'s `TraceLayer`, so the gateway and the
 //! export-builder describe their HTTP surface identically:
 //!
-//! ```ignore
+//! ```
+//! use axum::Router;
 //! use tower_http::trace::TraceLayer;
 //!
-//! Router::new()
+//! let app: Router = Router::new()
 //!     // ... routes ...
 //!     .layer(
 //!         TraceLayer::new_for_http()
 //!             .make_span_with(bvault_telemetry::http::OtelMakeSpan)
 //!             .on_response(bvault_telemetry::http::OtelOnResponse),
-//!     )
+//!     );
 //! ```
 //!
 //! Span names follow the OTel HTTP convention — `GET /playlists/{id}`, built

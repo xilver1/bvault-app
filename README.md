@@ -333,14 +333,9 @@ The CLI cross-compiles to `aarch64-linux-android` and runs under Termux:
 ./build_android.ps1   # cargo cross build --target aarch64-linux-android --release -p bvault-cli
 ```
 
-A small companion app, **BeatVault Connect** (`bvault-android-connect/`), handles the one
-thing a headless CLI can't do well on a phone: it opens a Google sign-in in a WebView and
-syncs the resulting YouTube cookies to the gateway, so authenticated ingestion works from
-mobile.
-
-A **native Android client** is in development in the parent repository (`bvault-android/`). It
-talks to the same gateway as the CLI; the contract both rely on is
-[`api/openapi.yaml`](api/openapi.yaml).
+The **native Android client** lives in the parent repository (`bvault-android/`). It talks to
+the same gateway as the CLI, and also uploads a YouTube `cookies.txt` when downloads need one;
+the contract both rely on is [`api/openapi.yaml`](api/openapi.yaml).
 
 ---
 
