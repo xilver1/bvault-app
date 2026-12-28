@@ -42,6 +42,7 @@ graph TB
         AW["analysis-worker<br/>CPU-bound, scalable"]
         EB["export-builder<br/>USB layout renderer"]
         YT["yt-dlp-ingest<br/>Python / FastAPI"]
+        SL["soulseek-ingest<br/>Soulseek via slskd"]
     end
 
     subgraph crates["Library crates"]
@@ -64,6 +65,7 @@ graph TB
     EB --> EXP & MAN
     EXP --> CORE
     YT -->|uploads| GW
+    SL -->|uploads| GW
 ```
 
 ### Crates
@@ -88,9 +90,10 @@ graph TB
 | Service | Role |
 |---------|------|
 | `gateway` | The public HTTP API (`axum`/`tokio`). Owns the DB schema, runs migrations on startup, enqueues jobs. |
-| `analysis-worker` | Pulls analysis jobs and runs decode + waveform generation. Stateless and horizontally scalable — several pods claim work concurrently under Postgres row locks. |
+| `analysis-worker` | Pulls analysis jobs and runs decode, beat grid, waveforms and sound quality. Stateless and horizontally scalable — several pods claim work concurrently under Postgres row locks. |
 | `export-builder` | Builds the `.pdb` + `ANLZ` layout in a staging area and returns a manifest to the client. |
-| `yt-dlp-ingest` | A Python/FastAPI worker wrapping `yt-dlp` directly, for maximum extractor compatibility. |
+| `yt-dlp-ingest` | A Python/FastAPI worker wrapping `yt-dlp` directly, for maximum extractor compatibility. Also reads Spotify playlists and finds the video that is each track. |
+| `soulseek-ingest` | Searches Soulseek through [slskd](https://github.com/slskd/slskd), in plain words through a language model or by exact words, and downloads what the user picks, checking each file is what it claims. |
 
 Full technical write-ups live in
 [`docs/technical_crates.md`](../docs/technical_crates.md) and
@@ -146,7 +149,7 @@ Add five tracks to a thousand-track playlist and only those five are transferred
 
 Metrics and logs already leave the cluster for the observability host — a Prometheus
 agent remote-writes, and a Grafana Alloy DaemonSet pushes pod logs to Loki. The third leg
-is **distributed tracing**: every service — the three Rust ones and the Python
+is **distributed tracing**: every service — the four Rust ones and the Python
 yt-dlp-ingest — exports OpenTelemetry spans over **OTLP/HTTP (protobuf, port 4318)** to
 **Grafana Tempo**, which sits beside Prometheus and Loki as another datasource in the same
 Grafana.
@@ -356,6 +359,7 @@ services/
 ├── gateway/            # axum API, schema owner
 ├── analysis-worker/    # scalable analysis consumer
 ├── export-builder/     # rekordbox layout renderer
-└── yt-dlp-ingest/      # Python ingest worker
+├── yt-dlp-ingest/      # Python ingest worker
+└── soulseek-ingest/    # Soulseek search and downloads
 crates/                 # eleven library crates (see table above)
 ```

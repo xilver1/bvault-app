@@ -39,7 +39,7 @@ pub async fn run_export_flow(playlist_name: &str, usb: bool, path: Option<String
 
     let http = Client::new();
 
-    // Let's fetch all playlists to find the ID
+    // The playlist's id, by its name.
     let playlists_res = http
         .get(format!("{}/playlists", base_url))
         .header("Authorization", format!("Bearer {}", session.token))

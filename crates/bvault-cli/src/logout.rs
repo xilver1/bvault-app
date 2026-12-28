@@ -5,12 +5,9 @@ use std::fs;
 use crate::client::{get_api_url, load_session};
 
 pub async fn run_logout_flow() -> Result<()> {
-    let session = match load_session() {
-        Ok(s) => s,
-        Err(_) => {
-            println!("You are not currently logged in.");
-            return Ok(());
-        }
+    let Ok(session) = load_session() else {
+        println!("You are not currently logged in.");
+        return Ok(());
     };
 
     let base_url = get_api_url();

@@ -345,7 +345,6 @@ dependencies = [
  "bvault-hash",
  "rustfft",
  "symphonia",
- "tempfile",
  "thiserror 1.0.69",
  "tracing",
 ]
@@ -360,7 +359,6 @@ dependencies = [
  "bvault-jobs",
  "bvault-store",
  "bvault-telemetry",
- "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -398,7 +396,6 @@ dependencies = [
  "terminal_size",
  "tiny_http",
  "tokio",
- "tracing",
  "tracing-subscriber",
  "uuid",
  "webbrowser",
@@ -414,7 +411,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -425,11 +421,9 @@ dependencies = [
  "bvault-hash",
  "bvault-manifest",
  "bvault-store",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
- "tracing",
 ]
 
 [[package]]
@@ -525,7 +519,6 @@ dependencies = [
  "serde",
  "sqlx",
  "thiserror 1.0.69",
- "tracing",
  "uuid",
 ]
 
@@ -585,7 +578,6 @@ dependencies = [
  "axum",
  "bvault-hash",
  "bvault-manifest",
- "futures-util",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

@@ -162,7 +162,7 @@ mod tests {
 
     /// Deterministic pseudo-random bytes (LCG) so the head and the tail of a
     /// >1 MiB buffer differ — exercising the sampling boundary rather than
-    /// hashing a uniform run where truncation wouldn't matter.
+    /// > hashing a uniform run where truncation wouldn't matter.
     fn pseudo_random(len: usize) -> Vec<u8> {
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         (0..len)

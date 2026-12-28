@@ -288,7 +288,10 @@ pub mod tests {
     fn what_the_user_asked_for() {
         let wanted = |min_kbps, formats: &[&str]| Wanted {
             min_kbps,
-            formats: formats.iter().map(|f| f.to_string()).collect(),
+            formats: formats
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
         };
         let mp3 = |kbps| file("a", r"x\a.mp3", kbps, 300);
         assert!(wanted(Some(320), &[]).accepts(&mp3(320)));

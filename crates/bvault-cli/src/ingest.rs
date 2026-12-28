@@ -107,7 +107,6 @@ pub async fn run_youtube_ingest(
         let _access_token =
             google_oauth_flow("https://www.googleapis.com/auth/youtube.readonly").await?;
         println!("✓ SSO authorization successful! Credentials cached.");
-        // TODO: Upload cookies/tokens to the backend yt-dlp-ingest service to fix bot detection.
         return Ok(());
     }
 
@@ -218,8 +217,6 @@ pub async fn run_youtube_ingest(
     pb.set_style(spinner_style());
     pb.enable_steady_tick(Duration::from_millis(100));
     pb.set_message("downloading & analyzing...");
-
-    // TODO: Include authentication cookies/tokens when triggering single ingest.
 
     let res = http
         .post(format!("{}/ingest/ytdlp", base_url))
@@ -343,7 +340,6 @@ async fn ingest_youtube_playlist(
     let mut job_ids = Vec::new();
     let pb_submit = indicatif::ProgressBar::new(to_submit.len() as u64);
     for target_url in &to_submit {
-        // TODO: Include authentication cookies/tokens when triggering batch ingest.
         let res = http
             .post(format!("{}/ingest/ytdlp", base_url))
             .header("Authorization", format!("Bearer {}", session_token))
@@ -814,9 +810,8 @@ fn subdirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 /// All audio files under `dir`, recursively (used when not grouping playlists).
 fn collect_audio_recursive(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
     let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();

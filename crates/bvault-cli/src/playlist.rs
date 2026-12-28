@@ -159,7 +159,7 @@ pub async fn run_playlist_add_flow(name: &str, add: &Option<String>) -> Result<(
     if let Some(add_str) = add {
         let queries: Vec<&str> = add_str
             .split(',')
-            .map(|s| s.trim())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
         for q in queries {
@@ -279,7 +279,7 @@ pub async fn run_playlist_remove_flow(name: &str, tracks_str: &str) -> Result<()
     let mut hashes_to_remove = Vec::new();
     let queries: Vec<&str> = tracks_str
         .split(',')
-        .map(|s| s.trim())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
 

@@ -39,6 +39,8 @@ tags:
   - name: youtube
   - name: soulseek
     description: 503 on every endpoint of a server without a Soulseek account.
+  - name: imports
+    description: A Spotify playlist, found track by track on YouTube and Soulseek, then downloaded as the user decides.
   - name: jobs
   - name: exports
     description: Served by the export-builder service.
@@ -944,6 +946,170 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /spotify/playlist:
+    get:
+      tags: [youtube]
+      operationId: readSpotifyPlaylist
+      summary: Read a public Spotify playlist's tracks
+      x-bvault-status: implemented
+      parameters:
+        - name: url
+          in: query
+          required: true
+          schema: { type: string, format: uri }
+      responses:
+        "200":
+          description: The playlist.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SpotifyPlaylist" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # --------------------------------------------------------------- imports
+  /imports:
+    get:
+      tags: [imports]
+      operationId: listImports
+      summary: The user's Spotify imports, the latest first
+      x-bvault-status: implemented
+      responses:
+        "200":
+          description: Imports.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ImportSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [imports]
+      operationId: startImport
+      summary: Read a Spotify playlist and start looking for each track
+      description: |
+        Every track is checked on YouTube (heard against Spotify's preview) and, with Soulseek
+        set up, searched there at the same time. Nothing downloads until `POST /imports/{id}/plan`.
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri, description: A Spotify playlist link. }
+      responses:
+        "200":
+          description: Started.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: { type: string, format: uuid }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /imports/{id}:
+    get:
+      tags: [imports]
+      operationId: getImport
+      summary: What was found for each track, and what is downloading
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/ImportId" }]
+      responses:
+        "200":
+          description: The import.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImportView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /imports/{id}/tracks/{position}:
+    get:
+      tags: [imports]
+      operationId: getImportTrackOptions
+      summary: Every candidate found for one track, to choose another
+      x-bvault-status: implemented
+      parameters:
+        - $ref: "#/components/parameters/ImportId"
+        - name: position
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Candidates.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [youtube, soulseek]
+                properties:
+                  youtube:
+                    type: array
+                    items: { $ref: "#/components/schemas/YoutubeCandidate" }
+                  soulseek:
+                    type: array
+                    items: { $ref: "#/components/schemas/SoulseekOption" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /imports/{id}/plan:
+    post:
+      tags: [imports]
+      operationId: planImport
+      summary: Download the tracks chosen, each from where the user chose
+      description: |
+        Tracks already in the library are only filed into the playlist. The playlist is created
+        the first time, named `playlist_name` or the import's title.
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/ImportId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [choices]
+              properties:
+                playlist_name: { type: [string, "null"] }
+                choices:
+                  type: array
+                  items:
+                    oneOf:
+                      - type: object
+                        required: [source, position, video_id]
+                        properties:
+                          source: { const: youtube }
+                          position: { type: integer }
+                          video_id: { type: string }
+                      - type: object
+                        required: [source, position, option]
+                        properties:
+                          source: { const: soulseek }
+                          position: { type: integer }
+                          option: { type: integer, description: A `SoulseekOption` id. }
+      responses:
+        "200":
+          description: Accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [queued, filed, playlist_id]
+                properties:
+                  queued: { type: integer }
+                  filed: { type: integer, description: Already in the library, and now in the playlist. }
+                  playlist_id: { type: string, format: uuid }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   # --------------------------------------------------------------- uploads
   /uploads:
     post:
@@ -1201,6 +1367,20 @@ paths:
                 properties:
                   job_id: { type: integer, format: int64 }
                   status: { type: string, const: accepted }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /downloads/{id}/cancel:
+    post:
+      tags: [jobs]
+      operationId: cancelDownload
+      summary: Cancel a download that hasn't started
+      description: It stays in `GET /downloads` as failed, with an error starting `cancelled`.
+      x-bvault-status: implemented
+      parameters: [{ $ref: "#/components/parameters/JobId" }]
+      responses:
+        "204": { description: Cancelled. }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -1506,6 +1686,11 @@ components:
       schema: { type: integer, format: int64 }
     ExportId:
       name: export_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ImportId:
+      name: id
       in: path
       required: true
       schema: { type: string, format: uuid }
@@ -1938,6 +2123,129 @@ components:
         entries:
           type: array
           items: { $ref: "#/components/schemas/SearchResult" }
+
+    SpotifyPlaylist:
+      type: object
+      required: [title, tracks]
+      properties:
+        title: { type: string }
+        tracks:
+          type: array
+          items:
+            type: object
+            required: [id, title, artists, duration_ms]
+            properties:
+              id: { type: string, description: Spotify's id of the track. }
+              title: { type: string }
+              artists: { type: array, items: { type: string } }
+              duration_ms: { type: integer }
+              preview_url: { type: string, format: uri }
+
+    ImportSummary:
+      type: object
+      required: [id, title, tracks, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        tracks: { type: integer }
+        created_at: { type: string, format: date-time }
+
+    ImportProgress:
+      type: object
+      required: [done, good, of]
+      properties:
+        done: { type: integer }
+        good: { type: integer, description: "YouTube: heard to be the recording. Soulseek: lossless or 320, the same length." }
+        of: { type: integer }
+
+    ImportLane:
+      type: string
+      enum: [searching, found, weak, not_found, failed, "off"]
+      description: "`weak`: on Soulseek, but worse or of another length. `off`: Soulseek isn't set up."
+
+    YoutubeCandidate:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, description: The video's id. }
+        title: { type: [string, "null"] }
+        channel: { type: [string, "null"] }
+        secs: { type: [number, "null"] }
+        where: { type: [string, "null"], enum: [music, video, null] }
+        similarity: { type: [number, "null"], description: How alike it sounded to the preview, 0 to 1. }
+        codec: { type: [string, "null"] }
+        kbps: { type: [integer, "null"] }
+
+    SoulseekOption:
+      type: object
+      required: [id, file_name, format, size_bytes, sources, available_now, same_length, lossless]
+      properties:
+        id: { type: integer, description: Its id in the search. }
+        file_name: { type: string }
+        format: { type: string }
+        kbps: { type: [integer, "null"] }
+        duration_secs: { type: [integer, "null"] }
+        size_bytes: { type: integer, format: int64 }
+        sources: { type: integer }
+        available_now: { type: boolean }
+        same_length: { type: boolean }
+        lossless: { type: boolean }
+
+    ImportView:
+      type: object
+      required: [id, title, created_at, youtube, tracks]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        playlist_id: { type: [string, "null"], format: uuid, description: Once a plan created it. }
+        created_at: { type: string, format: date-time }
+        youtube: { $ref: "#/components/schemas/ImportProgress" }
+        soulseek:
+          oneOf:
+            - $ref: "#/components/schemas/ImportProgress"
+            - type: "null"
+        tracks:
+          type: array
+          items:
+            type: object
+            required: [position, spotify_id, title, artists, duration_ms, owned, youtube, soulseek]
+            properties:
+              position: { type: integer }
+              spotify_id: { type: string }
+              title: { type: string }
+              artists: { type: array, items: { type: string } }
+              duration_ms: { type: integer }
+              preview_url: { type: [string, "null"], format: uri }
+              owned: { type: boolean, description: In the library already, from an earlier download of this track. }
+              youtube:
+                type: object
+                required: [state]
+                properties:
+                  state: { $ref: "#/components/schemas/ImportLane" }
+                  video_id: { type: [string, "null"] }
+                  codec: { type: [string, "null"] }
+                  kbps: { type: [integer, "null"] }
+                  similarity: { type: [number, "null"] }
+              soulseek:
+                type: object
+                required: [state]
+                properties:
+                  state: { $ref: "#/components/schemas/ImportLane" }
+                  option:
+                    oneOf:
+                      - $ref: "#/components/schemas/SoulseekOption"
+                      - type: "null"
+              suggested: { type: [string, "null"], enum: [youtube, soulseek, null] }
+              choice: { description: The choice a plan made for it, as sent. }
+              download:
+                oneOf:
+                  - type: object
+                    required: [job_id, status]
+                    properties:
+                      job_id: { type: integer, format: int64 }
+                      status: { $ref: "#/components/schemas/JobStatus" }
+                      error: { type: [string, "null"] }
+                  - type: "null"
 
     # --- uploads
     CreateUpload:

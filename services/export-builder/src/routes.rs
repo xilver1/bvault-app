@@ -367,6 +367,7 @@ async fn server_playlists(
     ids: &[Uuid],
 ) -> ApiResult<Vec<PlaylistInput>> {
     let mut playlists = Vec::new();
+    // Each once, however many times it was asked for.
     for id in ids.iter().collect::<BTreeSet<_>>() {
         if let Some(pl) = st.meta.get_playlist(user.id, *id).await? {
             playlists.push(PlaylistInput {

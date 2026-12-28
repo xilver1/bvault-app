@@ -233,9 +233,7 @@ fn generate_pwv5_section(detail: &WaveformDetail) -> Vec<u8> {
 
     // Header (24 bytes / 0x18) per DeepSymmetry spec:
     //   fourcc(4) | len_header(4) | len_tag(4) | len_entry_bytes(4) | len_entries(4) | unknown(4)
-    // then data. len_entry_bytes is ALWAYS 2 for PWV5. The previous code omitted
-    // len_entry_bytes entirely (wrote a 20-byte header), which shifted the count
-    // into the entry_bytes slot and made rekordbox read garbage -> hang.
+    // then data. len_entry_bytes is always 2 for PWV5; without it rekordbox hangs.
     let header_len = 24u32;
     let len_entry_bytes = 2u32;
     let len_entries = detail.entries.len() as u32;
@@ -506,8 +504,8 @@ fn generate_pwv4_section(color_preview: &WaveformColorPreview) -> Vec<u8> {
 
     // Header (24 bytes / 0x18) per DeepSymmetry spec:
     //   fourcc(4) | len_header(4) | len_tag(4) | len_entry_bytes(4) | len_entries(4) | unknown(4)
-    // len_entry_bytes is ALWAYS 6 for PWV4; len_entries = 1200. Data (7200 bytes)
-    // begins at byte 24. Previous 20-byte header omitted len_entry_bytes and hung rekordbox.
+    // len_entry_bytes is always 6 for PWV4; len_entries = 1200. Data (7200 bytes)
+    // begins at byte 24.
     let header_len = 24u32;
     let len_entry_bytes = 6u32;
     let len_entries = 1200u32;

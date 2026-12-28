@@ -1043,13 +1043,8 @@ impl PdbBuilder {
     fn build_track_row(&self, track: &TrackInfo) -> Result<Vec<u8>> {
         let analysis = &track.analysis;
 
-        // Track row has fixed fields + 21 string offsets
-        // We need to calculate the total size first to determine string offsets
-
-        // Fixed part: 0x5A bytes (90 bytes) before string offsets
-        // Then 21 × 2-byte offsets = 42 bytes
-        // Total fixed header: 132 bytes
-        const FIXED_SIZE: usize = 0x5E; // was 0x5A; +4 for unknown3/unknown4 (see below)
+        // Fixed fields, then 21 two-byte string offsets, then the strings.
+        const FIXED_SIZE: usize = 0x5E;
         const STRING_COUNT: usize = 21;
         const HEADER_SIZE: usize = FIXED_SIZE + STRING_COUNT * 2;
 
@@ -1125,81 +1120,79 @@ impl PdbBuilder {
         // 0x14-0x17: unknown2
         row.extend_from_slice(&0u32.to_le_bytes());
 
-        // 0x18-0x19: unknown3, 0x1A-0x1B: unknown4
-        // REQUIRED. These two u2 fields were missing, which placed artwork_id and
-        // every field after it 4 bytes too early relative to a real rekordbox row
-        // (per the Crate Digger KSY track_row). Values are unknown-purpose; 0 is fine.
+        // 0x18-0x19: unknown3, 0x1A-0x1B: unknown4 (Crate Digger's track_row).
+        // Purpose unknown and 0 is fine, but without them every later field is misplaced.
         row.extend_from_slice(&0u16.to_le_bytes());
         row.extend_from_slice(&0u16.to_le_bytes());
 
-        // 0x1C-0x1F: artwork_id  (NOTE: offsets in the comments below are now +4)
+        // 0x1C-0x1F: artwork_id
         row.extend_from_slice(&track.artwork_id.to_le_bytes());
 
-        // 0x1C-0x1F: key_id
+        // 0x20-0x23: key_id
         row.extend_from_slice(&track.key_id.to_le_bytes());
 
-        // 0x20-0x23: original_artist_id
+        // 0x24-0x27: original_artist_id
         row.extend_from_slice(&0u32.to_le_bytes());
 
-        // 0x24-0x27: label_id
+        // 0x28-0x2B: label_id
         row.extend_from_slice(&track.label_id.to_le_bytes());
 
-        // 0x28-0x2B: remixer_id
+        // 0x2C-0x2F: remixer_id
         row.extend_from_slice(&0u32.to_le_bytes());
 
-        // 0x2C-0x2F: bitrate (in kbps)
+        // 0x30-0x33: bitrate (in kbps)
         row.extend_from_slice(&analysis.bitrate.to_le_bytes());
 
-        // 0x30-0x33: track_number
+        // 0x34-0x37: track_number
         row.extend_from_slice(&analysis.track_number.unwrap_or(0).to_le_bytes());
 
-        // 0x34-0x37: tempo (BPM × 100)
+        // 0x38-0x3B: tempo (BPM × 100)
         let tempo = (analysis.bpm * 100.0).round() as u32;
         row.extend_from_slice(&tempo.to_le_bytes());
 
-        // 0x38-0x3B: genre_id
+        // 0x3C-0x3F: genre_id
         row.extend_from_slice(&track.genre_id.to_le_bytes());
 
-        // 0x3C-0x3F: album_id
+        // 0x40-0x43: album_id
         row.extend_from_slice(&track.album_id.to_le_bytes());
 
-        // 0x40-0x43: artist_id
+        // 0x44-0x47: artist_id
         row.extend_from_slice(&track.artist_id.to_le_bytes());
 
-        // 0x44-0x47: id
+        // 0x48-0x4B: id
         row.extend_from_slice(&analysis.id.to_le_bytes());
 
-        // 0x48-0x49: disc_number
+        // 0x4C-0x4D: disc_number
         row.extend_from_slice(&1u16.to_le_bytes());
 
-        // 0x4A-0x4B: play_count
+        // 0x4E-0x4F: play_count
         row.extend_from_slice(&0u16.to_le_bytes());
 
-        // 0x4C-0x4D: year
+        // 0x50-0x51: year
         row.extend_from_slice(&analysis.year.unwrap_or(0).to_le_bytes());
 
-        // 0x4E-0x4F: sample_depth
+        // 0x52-0x53: sample_depth
         row.extend_from_slice(&analysis.bit_depth.to_le_bytes());
 
-        // 0x50-0x51: duration (seconds)
+        // 0x54-0x55: duration (seconds)
         row.extend_from_slice(&(analysis.duration_secs as u16).to_le_bytes());
 
-        // 0x52-0x53: unknown - Kaitai says "always 41?"
+        // 0x56-0x57: unknown - Kaitai says "always 41?"
         row.extend_from_slice(&41u16.to_le_bytes());
 
-        // 0x54: color_id
+        // 0x58: color_id
         row.push(0);
 
-        // 0x55: rating
+        // 0x59: rating
         row.push(0);
 
-        // 0x56-0x57: unknown - Kaitai says "always 1?"
+        // 0x5A-0x5B: unknown - Kaitai says "always 1?"
         row.extend_from_slice(&1u16.to_le_bytes());
 
-        // 0x58-0x59: unknown - Kaitai says "alternating 2 or 3"
+        // 0x5C-0x5D: unknown - Kaitai says "alternating 2 or 3"
         row.extend_from_slice(&0x0003u16.to_le_bytes());
 
-        // 0x5A onwards: string offsets (21 × 2 bytes)
+        // 0x5E onwards: string offsets (21 × 2 bytes)
         for offset in &string_offsets {
             row.extend_from_slice(&offset.to_le_bytes());
         }

@@ -102,11 +102,8 @@ async fn run_ingest_status() -> Result<()> {
     let mut state_path = get_config_dir();
     state_path.push("last_ingest.json");
 
-    let content = match fs::read_to_string(&state_path) {
-        Ok(c) => c,
-        Err(_) => {
-            anyhow::bail!("No background ingest operation found.");
-        }
+    let Ok(content) = fs::read_to_string(&state_path) else {
+        anyhow::bail!("No background ingest operation found.");
     };
 
     let state: LastIngestState = serde_json::from_str(&content)?;

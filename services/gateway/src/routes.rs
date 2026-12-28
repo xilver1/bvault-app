@@ -849,7 +849,7 @@ async fn ingest_upload(
     {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" || name == "audio" {
-            file_name = field.file_name().map(|s| s.to_string());
+            file_name = field.file_name().map(std::string::ToString::to_string);
 
             let temp_dir = std::env::temp_dir();
             let tmp_path = temp_dir.join(Uuid::new_v4().to_string());

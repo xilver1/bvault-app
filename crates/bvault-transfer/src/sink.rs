@@ -338,11 +338,9 @@ pub struct SafWriter {
 
 impl SafWriter {
     async fn write_all(&mut self, buf: &[u8]) -> Result<()> {
-        // Take the handle out so we can also touch `self` (stderr) on error
-        // without a double mutable borrow.
-        let mut stdin = match self.stdin.take() {
-            Some(s) => s,
-            None => bail!("termux-saf-write stdin already closed"),
+        // Taken out so that `self` (stderr) can be read on error too.
+        let Some(mut stdin) = self.stdin.take() else {
+            bail!("termux-saf-write stdin already closed");
         };
         match stdin.write_all(buf).await {
             Ok(()) => {
@@ -521,9 +519,9 @@ pub mod saf {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let uri = stdout
             .lines()
-            .map(|l| l.trim())
+            .map(str::trim)
             .find(|l| l.starts_with("content://"))
-            .map(|l| l.to_string());
+            .map(std::string::ToString::to_string);
         Ok(uri)
     }
 

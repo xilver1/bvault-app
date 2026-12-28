@@ -85,7 +85,7 @@ pub fn validate_pdb(data: &[u8]) -> ValidationResult {
     }
 
     // Check page alignment
-    if data.len() % PAGE_SIZE != 0 {
+    if !data.len().is_multiple_of(PAGE_SIZE) {
         result.add_error(format!(
             "File size {} is not a multiple of page size {}",
             data.len(),
@@ -96,16 +96,7 @@ pub fn validate_pdb(data: &[u8]) -> ValidationResult {
 
     let actual_pages = (data.len() / PAGE_SIZE) as u32;
 
-    // Parse header (page 0)
-    // Header structure from page.rs FileHeader::to_page():
-    //   Bytes 0-3: zero
-    //   Bytes 4-7: page_size
-    //   Bytes 8-11: num_tables
-    //   Bytes 12-15: next_unused_page
-    //   Bytes 16-19: unknown
-    //   Bytes 20-23: sequence
-    //   Bytes 24-27: unknown
-    //   Bytes 28+: table pointers
+    // The header (page 0), as page.rs's FileHeader::to_page() writes it.
     let header = &data[0..PAGE_SIZE];
 
     // Validate page_size field (bytes 4-7)
@@ -133,12 +124,7 @@ pub fn validate_pdb(data: &[u8]) -> ValidationResult {
     let next_unused_page = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
     result.stats.total_pages = next_unused_page;
 
-    // Parse table pointers starting at byte 28
-    // TablePointer structure from page.rs:
-    //   Bytes 0-3: table_type
-    //   Bytes 4-7: empty_candidate
-    //   Bytes 8-11: first_page
-    //   Bytes 12-15: last_page
+    // Table pointers from byte 28, 16 bytes each: type, empty_candidate, first and last page.
     for i in 0..num_tables {
         let ptr_offset = 28 + (i as usize) * 16;
 
@@ -207,11 +193,7 @@ pub fn validate_pdb(data: &[u8]) -> ValidationResult {
         if first_page > 0 && first_page < actual_pages {
             let row_count = count_table_rows(data, first_page, actual_pages);
 
-            // Map table_type to stats field
-            // From page.rs PageType enum:
-            //   Tracks = 0, Genres = 1, Artists = 2, Albums = 3,
-            //   Labels = 4, Keys = 5, Colors = 6,
-            //   PlaylistTree = 7, PlaylistEntries = 8
+            // page.rs's PageType numbers.
             match table_type {
                 0 => result.stats.track_count = row_count,
                 1 => result.stats.genre_count = row_count,
@@ -254,10 +236,7 @@ fn count_table_rows(data: &[u8], first_page: u32, max_pages: u32) -> u32 {
         let page_start = (current_page as usize) * PAGE_SIZE;
         let page = &data[page_start..page_start + PAGE_SIZE];
 
-        // Extract row count from packed header bytes 24-26
-        // From page.rs PageBuilder::write_header():
-        //   let packed = (num_row_offsets & 0x1FFF) | ((num_rows & 0x7FF) << 13);
-        // So num_rows is the upper 11 bits (bits 13-23)
+        // Bytes 24-26 pack num_row_offsets (low 13 bits) and num_rows (upper 11).
         let packed = (page[24] as u32) | ((page[25] as u32) << 8) | ((page[26] as u32) << 16);
         let num_rows = (packed >> 13) & 0x7FF;
         total += num_rows;
@@ -271,24 +250,12 @@ fn count_table_rows(data: &[u8], first_page: u32, max_pages: u32) -> u32 {
 
 /// Validate a single data page
 fn validate_data_page(page: &[u8], expected_idx: u32) -> Result<()> {
-    // Data page header structure from page.rs PageBuilder::write_header():
-    //   Bytes 0-3: zero
-    //   Bytes 4-7: page_index
-    //   Bytes 8-11: page_type
-    //   Bytes 12-15: next_page
-    //   Bytes 16-19: version (1)
-    //   Bytes 20-23: unknown2
-    //   Bytes 24-26: packed row counts
-    //   Byte 27: page_flags (0x34 for data)
-    //   Bytes 28-29: free_size
-    //   Bytes 30-31: used_size
-
+    // The header is page.rs's PageBuilder::write_header().
     // The page reserved for a table without rows is all zeros.
     if page.iter().all(|b| *b == 0) {
         return Ok(());
     }
 
-    // Verify page_index matches position in file
     let stored_idx = u32::from_le_bytes([page[4], page[5], page[6], page[7]]);
     if stored_idx != expected_idx {
         return Err(Error::Validation(format!(
@@ -297,10 +264,7 @@ fn validate_data_page(page: &[u8], expected_idx: u32) -> Result<()> {
         )));
     }
 
-    // Check page_flags (byte 27)
-    // 0x34 = normal data page (from page.rs)
-    // 0x00 = sometimes seen for empty/unused pages
-    // 0x24, 0x64 = variations seen in real databases
+    // page_flags (byte 27): 0x34 for data, as written; 0x00, 0x24 and 0x64 seen in real databases.
     let flags = page[27];
     if flags != 0x34 && flags != 0x00 && flags != 0x24 && flags != 0x64 {
         return Err(Error::Validation(format!(

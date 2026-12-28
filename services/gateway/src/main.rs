@@ -1,4 +1,4 @@
-//! bvault-export gateway: the HTTP API that fronts the pipeline. It owns the
+//! gateway: the HTTP API that fronts the pipeline. It owns the
 //! database (runs migrations), resolves playlists into analysis work, submits
 //! jobs, and reports batch progress by polling. Thin client, fat server.
 
@@ -29,13 +29,10 @@ use bvault_store::{ArtifactStore, RawStore};
 use crate::config::Config;
 use crate::state::AppState;
 
-// Current-thread runtime: this gateway serves one household's phone, not a fleet.
-// It keeps the pod's memory footprint minimal, in keeping with the whole design.
+// Current-thread: it serves one household, and keeps the pod small.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    // Held to the end of `main`: dropping it flushes any spans the batch
-    // exporter is still sitting on, so a shutdown doesn't swallow the last few
-    // seconds of traces.
+    // Held to the end, so the last spans are flushed on the way out.
     let _telemetry = bvault_telemetry::init("bvault-gateway");
 
     let config = Config::from_env().context("loading config from environment")?;

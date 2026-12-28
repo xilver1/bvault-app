@@ -3,12 +3,10 @@ import logging
 import re
 import sys
 import tempfile
-import time
 import random
 import asyncio
 from typing import Optional
-from fastapi import FastAPI, BackgroundTasks, HTTPException, Header, Query
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Header
 import httpx
 import shutil, uuid
 import urllib.error
@@ -171,11 +169,10 @@ async def startup_event():
     limiter = to_thread.current_default_thread_limiter()
     limiter.total_tokens = 2
 
-    # Pre-initialize yt-dlp to avoid thread race conditions during plugin registration.
-    # Without this, multiple threads calling yt_dlp.YoutubeDL() concurrently will crash
-    # with "AssertionError: PoTokenProvider already registered".
+    # Once before any thread does: yt-dlp registers its plugins on first use, and two
+    # threads at once fail with "PoTokenProvider already registered".
     try:
-        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'logger': _YTDLP_LOGGER}) as ydl:
+        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'logger': _YTDLP_LOGGER}):
             pass
     except Exception:
         log.exception("yt-dlp pre-init failed")

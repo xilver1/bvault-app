@@ -24,8 +24,6 @@ pub async fn run_download_flow(query: &str, is_playlist: bool, out_dir: &str) ->
 
     let mut tracks_to_download = Vec::new(); // (hash, title)
 
-    // all_tracks no longer fetched upfront for non-playlist flow
-
     if is_playlist {
         let playlist = fetch_playlist_by_name(&http, &base_url, &session.token, query)
             .await?
@@ -69,7 +67,7 @@ pub async fn run_download_flow(query: &str, is_playlist: bool, out_dir: &str) ->
     } else {
         let queries: Vec<&str> = query
             .split(',')
-            .map(|s| s.trim())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
         for q in queries {

@@ -455,8 +455,7 @@ impl PageBuilder {
             self.data[group_start + 32..group_start + 34]
                 .copy_from_slice(&presence_flags.to_le_bytes());
 
-            // Bytes 34-35: MUST be a copy of presence_flags (not padding!)
-            // This is required by rekordbox - empirically verified
+            // Bytes 34-35: a copy of presence_flags, not padding: rekordbox requires it.
             self.data[group_start + 34..group_start + 36]
                 .copy_from_slice(&presence_flags.to_le_bytes());
         }

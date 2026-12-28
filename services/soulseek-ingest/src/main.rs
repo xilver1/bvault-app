@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    // Held for the life of the process, to flush the last spans on the way out.
+    // Held to the end, so the last spans are flushed on the way out.
     let _telemetry = bvault_telemetry::init("bvault-soulseek-ingest");
     let config = Config::from_env().context("loading config from environment")?;
 
@@ -109,7 +109,7 @@ async fn serve() -> anyhow::Result<()> {
         downloads_dir: config.downloads_dir,
     };
     info!(
-        model = worker.searcher.llm.as_ref().map(|llm| llm.model()),
+        model = worker.searcher.llm.as_ref().map(llm::Llm::model),
         "soulseek-ingest ready"
     );
     worker.run().await;

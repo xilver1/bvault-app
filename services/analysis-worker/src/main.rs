@@ -24,8 +24,7 @@ use crate::worker::Worker;
 // + sleep); the heavy analysis runs on the blocking pool. Minimal footprint.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    // Held for the life of the process so the batch exporter gets flushed on
-    // the way out rather than losing the last jobs' spans.
+    // Held to the end, so the last spans are flushed on the way out.
     let _telemetry = bvault_telemetry::init("bvault-analysis-worker");
 
     let config = Config::from_env().context("loading config from environment")?;

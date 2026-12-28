@@ -1,4 +1,4 @@
-//! bvault-export export-builder: renders a USB export into staging and serves
+//! export-builder: renders a USB export into staging and serves
 //! the stateless reconcile transfer. Builds are throwaway; the client (phone)
 //! drives the diff-and-pull loop.
 
@@ -27,8 +27,7 @@ use crate::state::AppState;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    // Held for the life of the process so the batch exporter is flushed on the
-    // way out instead of dropping the last spans.
+    // Held to the end, so the last spans are flushed on the way out.
     let _telemetry = bvault_telemetry::init("bvault-export-builder");
 
     let config = Config::from_env().context("loading config from environment")?;

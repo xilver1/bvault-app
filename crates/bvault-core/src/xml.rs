@@ -271,7 +271,7 @@ fn kind_string(ft: FileType, file_path: &str) -> String {
             let ext = Path::new(file_path)
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|e| e.to_uppercase())
+                .map(str::to_uppercase)
                 .unwrap_or_default();
             if ext.is_empty() {
                 String::new()
