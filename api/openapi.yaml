@@ -37,6 +37,8 @@ tags:
   - name: ingest
   - name: uploads
   - name: youtube
+  - name: soundcloud
+    description: With each user's own account (M25). 428 when the user has to sign in.
   - name: soulseek
     description: 503 on every endpoint of a server without a Soulseek account.
   - name: imports
@@ -239,6 +241,170 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/YoutubeCookieStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ---------------------------------------------------------------- soundcloud (M25)
+  /auth/soundcloud:
+    get:
+      tags: [soundcloud]
+      operationId: soundcloudStatus
+      summary: Whether the server holds a SoundCloud session of the user's, and SoundCloud still accepts it
+      x-bvault-status: implemented
+      responses:
+        "200":
+          description: Session health.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SoundcloudStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    put:
+      tags: [soundcloud]
+      operationId: setSoundcloudSession
+      summary: Store the session the user signed in with in the app's window (encrypted at rest with AES-256-GCM)
+      description: Only with a user session, never with the internal key. Clients never read it back.
+      x-bvault-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SoundcloudSession" }
+      responses:
+        "204": { description: Stored. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [soundcloud]
+      operationId: deleteSoundcloudSession
+      summary: Forget the user's SoundCloud session
+      x-bvault-status: implemented
+      responses:
+        "204": { description: Forgotten (or there was none). }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /soundcloud/likes:
+    get:
+      tags: [soundcloud]
+      operationId: soundcloudLikes
+      summary: The user's liked tracks, newest first, a page at a time
+      x-bvault-status: implemented
+      parameters:
+        - { $ref: "#/components/parameters/SoundcloudNext" }
+      responses:
+        "200":
+          description: A page of tracks.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SoundcloudTracks" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "428": { $ref: "#/components/responses/SoundcloudSignIn" }
+
+  /soundcloud/playlists:
+    get:
+      tags: [soundcloud]
+      operationId: soundcloudPlaylists
+      summary: The user's own playlists and albums, those they like, and those SoundCloud made for them
+      x-bvault-status: implemented
+      responses:
+        "200":
+          description: Playlists (without tracks).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SoundcloudPlaylistSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "428": { $ref: "#/components/responses/SoundcloudSignIn" }
+
+  /soundcloud/playlist:
+    get:
+      tags: [soundcloud]
+      operationId: soundcloudPlaylist
+      summary: What a SoundCloud link leads to, with every track
+      description: A set, an album, one made for the user, or a single track as a list of one. Short `on.soundcloud.com` links are followed.
+      x-bvault-status: implemented
+      parameters:
+        - name: url
+          in: query
+          required: true
+          schema: { type: string, format: uri }
+      responses:
+        "200":
+          description: The playlist.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SoundcloudPlaylist" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "428": { $ref: "#/components/responses/SoundcloudSignIn" }
+
+  /soundcloud/search:
+    get:
+      tags: [soundcloud]
+      operationId: searchSoundcloud
+      summary: SoundCloud's own track search, as the user
+      x-bvault-status: implemented
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 300 }
+        - { $ref: "#/components/parameters/SoundcloudNext" }
+      responses:
+        "200":
+          description: A page of tracks.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SoundcloudTracks" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "428": { $ref: "#/components/responses/SoundcloudSignIn" }
+
+  /internal/soundcloud/session:
+    get:
+      tags: [soundcloud, internal]
+      operationId: getSoundcloudSession
+      summary: The user's SoundCloud session, decrypted, for yt-dlp-ingest only
+      x-bvault-status: implemented
+      security: [{ internalKey: [], internalUser: [] }]
+      responses:
+        "200":
+          description: The session.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SoundcloudSession" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /internal/soundcloud/expired:
+    post:
+      tags: [soundcloud, internal]
+      operationId: expireSoundcloudSession
+      summary: SoundCloud refused the session; the app is to ask the user to sign in again
+      x-bvault-status: implemented
+      security: [{ internalKey: [], internalUser: [] }]
+      responses:
+        "204": { description: Marked expired. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /internal/soundcloud/original-turn:
+    post:
+      tags: [soundcloud, internal]
+      operationId: soundcloudOriginalTurn
+      summary: Book the user's next turn to ask for an original file (one every 7.5 s, across every pod)
+      x-bvault-status: implemented
+      security: [{ internalKey: [], internalUser: [] }]
+      responses:
+        "200":
+          description: When the turn comes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [at]
+                properties:
+                  at: { type: string, format: date-time }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
   # ---------------------------------------------------------------- tracks
@@ -1705,6 +1871,13 @@ components:
       required: true
       schema: { type: string, format: uuid }
 
+    SoundcloudNext:
+      name: next
+      in: query
+      required: false
+      description: The `next` of the page before; absent for the first.
+      schema: { type: string, format: uri }
+
   responses:
     BadRequest:
       description: Invalid input. The message is human-readable.
@@ -1728,6 +1901,11 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     TooLarge:
       description: Body exceeds the size limit.
+    SoundcloudSignIn:
+      description: The server holds no SoundCloud session of the user's, or SoundCloud no longer accepts it.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
 
   schemas:
     Sound:
@@ -2004,13 +2182,60 @@ components:
           description: Null in practice; derive the image from `video_id`.
         video_id: { type: string }
 
+    SoundcloudStatus:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [missing, expired, ok] }
+    SoundcloudSession:
+      type: object
+      required: [token]
+      properties:
+        token: { type: string, description: "The `oauth_token` cookie of soundcloud.com: 20 to 4096 printable characters, no `;`." }
+    SoundcloudTrack:
+      type: object
+      required: [url, title, quality]
+      properties:
+        url: { type: string, format: uri, description: The track's page; what `/ingest/ytdlp/batch` takes. }
+        title: { type: string }
+        artist: { type: [string, "null"] }
+        duration_seconds: { type: [number, "null"] }
+        artwork_url: { type: [string, "null"], format: uri }
+        quality:
+          type: string
+          enum: [original, aac_160, low, drm, preview, blocked]
+          description: "What downloading it would give: its author's file, the 160 kbps AAC stream, a poorer stream (AAC 96, MP3 128); or why it can't be: encrypted, Go+ only (a 30-second preview), not in this country."
+        external_download: { type: [string, "null"], format: uri, description: Where its author offers it outside SoundCloud. }
+    SoundcloudTracks:
+      type: object
+      required: [tracks]
+      properties:
+        tracks: { type: array, items: { $ref: "#/components/schemas/SoundcloudTrack" } }
+        next: { type: [string, "null"], format: uri, description: Absent or null on the last page. }
+    SoundcloudPlaylistSummary:
+      type: object
+      required: [title, url, kind]
+      properties:
+        title: { type: string }
+        url: { type: string, format: uri }
+        kind: { type: string, enum: [own, liked, for_you] }
+        track_count: { type: [integer, "null"] }
+        artwork_url: { type: [string, "null"], format: uri }
+    SoundcloudPlaylist:
+      type: object
+      required: [title, url, tracks]
+      properties:
+        title: { type: string }
+        url: { type: string, format: uri }
+        tracks: { type: array, items: { $ref: "#/components/schemas/SoundcloudTrack" } }
+
     Download:
       type: object
       required: [job_id, source, url, title, status, error, track, playlists, created_at, finished_at]
       properties:
         job_id: { type: integer, format: int64 }
-        source: { type: string, enum: [youtube, soulseek] }
-        url: { type: [string, "null"], description: Only from YouTube. }
+        source: { type: string, enum: [youtube, soulseek, soundcloud] }
+        url: { type: [string, "null"], description: The page it came from, for YouTube and SoundCloud. }
         title: { type: [string, "null"], description: As named in the request. }
         status: { type: string, enum: [pending, running, succeeded, failed, dead] }
         error: { type: [string, "null"] }
