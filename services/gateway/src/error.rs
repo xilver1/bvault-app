@@ -17,6 +17,8 @@ pub enum GatewayError {
     Outdated,
     /// YouTube has to recognise the user for this, and it doesn't.
     YoutubeSignIn,
+    /// The user has to sign in to SoundCloud (again) for this.
+    SoundcloudSignIn,
     /// This server does without it: the named service is not deployed.
     NotSetUp(&'static str),
     /// An internal failure with a message logged but not returned to the client.
@@ -57,6 +59,10 @@ impl IntoResponse for GatewayError {
             GatewayError::YoutubeSignIn => (
                 StatusCode::PRECONDITION_FAILED,
                 "YouTube needs the user to sign in again".to_string(),
+            ),
+            GatewayError::SoundcloudSignIn => (
+                StatusCode::PRECONDITION_REQUIRED,
+                "SoundCloud needs the user to sign in".to_string(),
             ),
             GatewayError::NotSetUp(what) => (
                 StatusCode::SERVICE_UNAVAILABLE,

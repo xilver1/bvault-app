@@ -16,7 +16,7 @@ use bvault_store::{ArtifactStore, RawStore};
 
 use crate::error::{ApiResult, GatewayError};
 use crate::state::AppState;
-use crate::{audio, imports, marks, sessions, soulseek, youtube};
+use crate::{audio, imports, marks, sessions, soulseek, soundcloud, youtube};
 
 /// Audio uploads are large (lossless DJ files, not just mp3), so the upload
 /// route opts out of axum's 2 MiB default. Other routes keep the small default.
@@ -36,6 +36,25 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(youtube::delete_cookies),
         )
         .route("/auth/youtube/status", get(youtube::cookie_status))
+        .route(
+            "/auth/soundcloud",
+            get(soundcloud::status)
+                .put(soundcloud::set_session)
+                .delete(soundcloud::delete_session),
+        )
+        .route("/internal/soundcloud/session", get(soundcloud::get_session))
+        .route(
+            "/internal/soundcloud/expired",
+            post(soundcloud::expire_session),
+        )
+        .route(
+            "/internal/soundcloud/original-turn",
+            post(soundcloud::original_turn),
+        )
+        .route("/soundcloud/likes", get(soundcloud::likes))
+        .route("/soundcloud/playlists", get(soundcloud::playlists))
+        .route("/soundcloud/playlist", get(soundcloud::playlist))
+        .route("/soundcloud/search", get(soundcloud::search))
         .route("/auth/me", get(sessions::me))
         .route("/auth/sessions", get(sessions::list))
         .route("/auth/sessions/{id}", delete(sessions::revoke))
@@ -1114,6 +1133,11 @@ async fn ingest_ytdlp(
     let _service_url = st.config.yt_dlp_service_url.as_deref().ok_or_else(|| {
         GatewayError::BadRequest("yt-dlp ingestion service is not configured".into())
     })?;
+    if !youtube::downloadable(&req.url) {
+        return Err(GatewayError::BadRequest(
+            "only YouTube and SoundCloud tracks can be downloaded".into(),
+        ));
+    }
 
     for id in &req.playlist_ids {
         st.meta
@@ -1255,7 +1279,12 @@ async fn downloads(
                 ("soulseek", None, Some(title))
             } else {
                 let asked: YtDlpIngestJob = payload_of(&job)?;
-                ("youtube", Some(asked.url), asked.title)
+                let source = if soundcloud::is_track(&asked.url) {
+                    "soundcloud"
+                } else {
+                    "youtube"
+                };
+                (source, Some(asked.url), asked.title)
             };
             Ok(DownloadView {
                 job_id: job.id,

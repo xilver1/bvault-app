@@ -206,6 +206,19 @@ struct BatchVideo {
     wanted: Option<SpotifyTrack>,
 }
 
+/// May yt-dlp be pointed at `url`? Only at YouTube and at a single SoundCloud
+/// track: it runs inside the cluster, and would fetch any address it is given.
+pub fn downloadable(url: &str) -> bool {
+    const YOUTUBE: [&str; 5] = [
+        "https://www.youtube.com/",
+        "https://youtube.com/",
+        "https://m.youtube.com/",
+        "https://music.youtube.com/",
+        "https://youtu.be/",
+    ];
+    YOUTUBE.iter().any(|start| url.starts_with(start)) || crate::soundcloud::is_track(url)
+}
+
 /// Is `video` a Spotify track to look for, and one described within reason?
 fn valid_spotify(video: &BatchVideo) -> bool {
     let Some(wanted) = &video.wanted else {
@@ -246,6 +259,15 @@ pub async fn ingest_batch(
     if !req.videos.iter().all(valid_spotify) {
         return Err(GatewayError::BadRequest(
             "a Spotify track is named by its page".into(),
+        ));
+    }
+    if !req
+        .videos
+        .iter()
+        .all(|v| v.wanted.is_some() || downloadable(&v.url))
+    {
+        return Err(GatewayError::BadRequest(
+            "only YouTube and SoundCloud tracks can be downloaded".into(),
         ));
     }
     for id in &req.playlist_ids {
@@ -443,6 +465,19 @@ mod tests {
         assert!(signed_in(&account));
         let signed_out = format!("{visit}.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\t\n");
         assert!(!signed_in(&signed_out));
+    }
+
+    #[test]
+    fn only_youtube_and_soundcloud_tracks_are_downloaded() {
+        assert!(downloadable("https://www.youtube.com/watch?v=abc"));
+        assert!(downloadable("https://youtu.be/abc"));
+        assert!(downloadable("https://music.youtube.com/watch?v=abc"));
+        assert!(downloadable("https://soundcloud.com/artist/track"));
+        assert!(!downloadable("https://soundcloud.com/artist/sets/set"));
+        assert!(!downloadable("http://www.youtube.com/watch?v=abc"));
+        assert!(!downloadable("https://www.youtube.com.evil.example/x"));
+        assert!(!downloadable("http://169.254.169.254/latest/meta-data"));
+        assert!(!downloadable("file:///etc/passwd"));
     }
 
     #[test]

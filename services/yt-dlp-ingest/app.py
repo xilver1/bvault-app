@@ -9,12 +9,16 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Header
 import httpx
 import shutil, uuid
+import time
+import mimetypes
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 
 import spotify
+import soundcloud
 from anyio import CapacityLimiter, to_thread
 
 from opentelemetry import trace
@@ -312,7 +316,87 @@ def _report_job(job_id: int, user_id: str, gateway_url: str, ok: bool, error: Op
         log.exception("failed to report job %s", job_id)
 
 
+def _internal_headers(user_id: str) -> dict:
+    headers = {"X-User-Id": user_id}
+    if INTERNAL_API_KEY:
+        headers["X-Internal-Key"] = INTERNAL_API_KEY
+    return headers
+
+
+def _upload(path: str, title: str, artist: str, user_id: str, gateway_url: str) -> Optional[str]:
+    """Hand a downloaded file to the gateway, which stores and analyzes it; its hash."""
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    with open(path, "rb") as f:
+        files = {
+            "file": (os.path.basename(path), f, mime),
+            "title": (None, title),
+            "artist": (None, artist),
+        }
+        log.info("uploading %r to gateway", title)
+        # An original WAV can be over 100 MB.
+        res = httpx.post(f"{gateway_url.rstrip('/')}/ingest/upload", files=files,
+                         headers=_internal_headers(user_id), timeout=300.0)
+    if res.status_code >= 400:
+        log.error("upload rejected %s: %s", res.status_code, res.text)
+    res.raise_for_status()
+    log.info("ingested %r, gateway returned %s", title, res.status_code)
+    return res.json().get("hash")
+
+
+# ---- SoundCloud (M25) -------------------------------------------------------------
+
+def _soundcloud_session(user_id: str, options: Optional[dict] = None) -> soundcloud.Session:
+    """yt-dlp signed in as the user, or SignIn after telling the gateway why."""
+    res = httpx.get(f"{GATEWAY_URL.rstrip('/')}/internal/soundcloud/session",
+                    headers=_internal_headers(user_id), timeout=10.0)
+    if res.status_code == 404:
+        raise soundcloud.SignIn("no SoundCloud session")
+    res.raise_for_status()
+    try:
+        return soundcloud.Session(res.json().get("token"), {"logger": _YTDLP_LOGGER, **(options or {})})
+    except soundcloud.SignIn:
+        httpx.post(f"{GATEWAY_URL.rstrip('/')}/internal/soundcloud/expired",
+                   headers=_internal_headers(user_id), timeout=10.0)
+        raise
+
+
+def _wait_original_turn(user_id: str):
+    """Block until this account may ask for another original file: the gateway
+    hands out turns for every pod, so the account stays under SoundCloud's limit."""
+    res = httpx.post(f"{GATEWAY_URL.rstrip('/')}/internal/soundcloud/original-turn",
+                     headers=_internal_headers(user_id), timeout=10.0)
+    res.raise_for_status()
+    at = datetime.fromisoformat(res.json()["at"].replace("Z", "+00:00"))
+    wait = (at - datetime.now(timezone.utc)).total_seconds()
+    if wait > 0:
+        log.info("waiting %.1fs for the next SoundCloud original", wait)
+        time.sleep(min(wait, 600.0))
+
+
+def _process_soundcloud(url: str, user_id: str, job_id: int, gateway_url: str):
+    """(success, permanent, error, hash), as process_yt_dlp_once answers."""
+    job_tmp = os.path.join(tempfile.gettempdir(), f"soundcloud-{job_id}-{uuid.uuid4().hex[:8]}")
+    os.makedirs(job_tmp, exist_ok=True)
+    try:
+        path, title, artist = soundcloud.download(
+            lambda options: _soundcloud_session(user_id, options), url, job_tmp,
+            lambda: _wait_original_turn(user_id))
+        return (True, False, "", _upload(path, title, artist, user_id, gateway_url))
+    except soundcloud.SignIn:
+        return (False, True, "SoundCloud: sign in again in the app", None)
+    except soundcloud.NotDownloadable as e:
+        return (False, True, str(e), None)
+    except Exception as e:
+        err_str = str(e)
+        permanent = "DRM protected" in err_str or "HTTP Error 404" in err_str
+        return (False, permanent, err_str, None)
+    finally:
+        shutil.rmtree(job_tmp, ignore_errors=True)
+
+
 def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url: str, match: Optional[dict] = None):
+    if not match and soundcloud.is_track(url):
+        return _process_soundcloud(url, user_id, job_id, target_gateway_url)
     job_tmp = os.path.join(tempfile.gettempdir(), f"ytdlp-{job_id}-{uuid.uuid4().hex[:8]}")
     os.makedirs(job_tmp, exist_ok=True)
     
@@ -390,24 +474,7 @@ def process_yt_dlp_once(url: str, user_id: str, job_id: int, target_gateway_url:
                 raise RuntimeError(f"MP3 file was not created at {mp3_filename}")
 
             try:
-                with open(mp3_filename, "rb") as f:
-                    files = {
-                        "file": (os.path.basename(mp3_filename), f, "audio/mpeg"),
-                        "title": (None, title),
-                        "artist": (None, artist),
-                    }
-                    headers = {"X-User-Id": user_id}
-                    if INTERNAL_API_KEY:
-                        headers["X-Internal-Key"] = INTERNAL_API_KEY
-
-                    upload_url = f"{target_gateway_url.rstrip('/')}/ingest/upload"
-                    log.info("uploading %r to gateway", title)
-                    res = httpx.post(upload_url, files=files, headers=headers, timeout=60.0)
-                    if res.status_code >= 400:
-                        log.error("upload rejected %s: %s", res.status_code, res.text)
-                    res.raise_for_status()
-                    track_hash = res.json().get("hash")
-                    log.info("ingested %r, gateway returned %s", title, res.status_code)
+                track_hash = _upload(mp3_filename, title, artist, user_id, target_gateway_url)
             finally:
                 if os.path.exists(mp3_filename):
                     os.remove(mp3_filename)
@@ -626,6 +693,45 @@ async def playlist(url: str, x_user_id: str = Header(), x_internal_key: Optional
 @app.get("/my-playlists")
 async def my_playlists(x_user_id: str = Header(), x_internal_key: Optional[str] = Header(None)):
     return await _answer(x_internal_key, _my_playlists, x_user_id)
+
+
+def _soundcloud_read(user_id: str, question):
+    """Ask SoundCloud as the user: 412 if they must sign in, 400 for a link that is
+    not what was asked for, 404 if it is not there for them."""
+    try:
+        return question(_soundcloud_session(user_id))
+    except soundcloud.SignIn:
+        raise HTTPException(status_code=412, detail="Sign in to SoundCloud")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except yt_dlp.utils.ExtractorError as e:
+        log.warning("SoundCloud refused: %s", e)
+        status = 404 if "404" in str(e) or "403" in str(e) else 502
+        raise HTTPException(status_code=status, detail="SoundCloud refused")
+
+
+@app.get("/soundcloud/likes")
+async def soundcloud_likes(x_user_id: str = Header(), next: Optional[str] = None,
+                           x_internal_key: Optional[str] = Header(None)):
+    return await _answer(x_internal_key, _soundcloud_read, x_user_id, lambda s: s.likes(next))
+
+
+@app.get("/soundcloud/playlists")
+async def soundcloud_playlists(x_user_id: str = Header(), x_internal_key: Optional[str] = Header(None)):
+    return await _answer(x_internal_key, _soundcloud_read, x_user_id, lambda s: s.playlists())
+
+
+@app.get("/soundcloud/playlist")
+async def soundcloud_playlist(url: str, x_user_id: str = Header(), x_internal_key: Optional[str] = Header(None)):
+    if not (soundcloud.LINK.fullmatch(url) or soundcloud.SHORT_LINK.fullmatch(url)):
+        raise HTTPException(status_code=400, detail="Not a SoundCloud link")
+    return await _answer(x_internal_key, _soundcloud_read, x_user_id, lambda s: s.playlist(url))
+
+
+@app.get("/soundcloud/search")
+async def soundcloud_search(q: str, x_user_id: str = Header(), next: Optional[str] = None,
+                            x_internal_key: Optional[str] = Header(None)):
+    return await _answer(x_internal_key, _soundcloud_read, x_user_id, lambda s: s.search(q, next))
 
 
 def _video(entry: dict) -> dict:

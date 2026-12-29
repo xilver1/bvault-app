@@ -484,11 +484,13 @@ async fn a_download_can_be_followed_until_it_is_an_analyzed_track(pool: PgPool) 
     let s = Server::new(pool);
     let user = s.user("dj").await;
     let warm_up = s.playlist(user, "Warm up", &[]).await;
-    let job = s.download(user, "https://yt/1", &[&warm_up]).await;
+    let job = s
+        .download(user, "https://www.youtube.com/watch?v=1", &[&warm_up])
+        .await;
 
     let queued = &s.downloads(user).await[0];
     assert_eq!(queued["job_id"], job);
-    assert_eq!(queued["url"], "https://yt/1");
+    assert_eq!(queued["url"], "https://www.youtube.com/watch?v=1");
     assert_eq!(queued["title"], "From the search");
     assert_eq!(queued["status"], "pending");
     assert_eq!(queued["track"], Value::Null);
@@ -498,7 +500,10 @@ async fn a_download_can_be_followed_until_it_is_an_analyzed_track(pool: PgPool) 
     let (_, claimed) = s
         .call(user, "POST", "/internal/jobs/claim", Some(claim))
         .await;
-    assert_eq!(claimed["payload"]["url"], "https://yt/1");
+    assert_eq!(
+        claimed["payload"]["url"],
+        "https://www.youtube.com/watch?v=1"
+    );
     assert_eq!(s.downloads(user).await[0]["status"], "running");
 
     s.track(user, "ab01", "The real title").await; // the service uploads it…
@@ -524,8 +529,14 @@ async fn asking_twice_downloads_once_and_serves_both_playlists(pool: PgPool) {
         s.playlist(user, "B", &[]).await,
         s.playlist(user, "Late", &[]).await,
     );
-    let job = s.download(user, "https://yt/1", &[&a]).await;
-    assert_eq!(s.download(user, "https://yt/1", &[&b]).await, job);
+    let job = s
+        .download(user, "https://www.youtube.com/watch?v=1", &[&a])
+        .await;
+    assert_eq!(
+        s.download(user, "https://www.youtube.com/watch?v=1", &[&b])
+            .await,
+        job
+    );
     assert_eq!(
         s.downloads(user).await[0]["playlists"]
             .as_array()
@@ -563,25 +574,36 @@ async fn asking_twice_downloads_once_and_serves_both_playlists(pool: PgPool) {
 async fn downloads_list_unfinished_first_and_a_retry_replaces_the_failure(pool: PgPool) {
     let s = Server::new(pool);
     let user = s.user("dj").await;
-    let failed = s.download(user, "https://yt/failed", &[]).await;
+    let failed = s
+        .download(user, "https://www.youtube.com/watch?v=failed", &[])
+        .await;
     s.report(user, failed, json!({"ok": false, "error": "Private video"}))
         .await;
     // Reported by a yt-dlp service that predates `result`.
-    let old = s.download(user, "https://yt/old", &[]).await;
+    let old = s
+        .download(user, "https://www.youtube.com/watch?v=old", &[])
+        .await;
     s.report(user, old, json!({"ok": true})).await;
-    s.download(user, "https://yt/waiting", &[]).await;
+    s.download(user, "https://www.youtube.com/watch?v=waiting", &[])
+        .await;
 
     let list = s.downloads(user).await;
     assert_eq!(column(&list, "status"), ["pending", "succeeded", "dead"]);
     assert_eq!(list[1]["track"], Value::Null);
     assert_eq!(list[2]["error"], "Private video");
 
-    let retry = s.download(user, "https://yt/failed", &[]).await;
+    let retry = s
+        .download(user, "https://www.youtube.com/watch?v=failed", &[])
+        .await;
     assert_ne!(retry, failed);
     let list = s.downloads(user).await;
     assert_eq!(
         column(&list, "url"),
-        ["https://yt/failed", "https://yt/waiting", "https://yt/old"]
+        [
+            "https://www.youtube.com/watch?v=failed",
+            "https://www.youtube.com/watch?v=waiting",
+            "https://www.youtube.com/watch?v=old"
+        ]
     );
     assert_eq!(list[0]["error"], Value::Null);
 
@@ -596,18 +618,21 @@ async fn downloads_list_unfinished_first_and_a_retry_replaces_the_failure(pool: 
 async fn downloads_are_private_to_their_owner(pool: PgPool) {
     let s = Server::new(pool);
     let (owner, other) = (s.user("dj").await, s.user("guest").await);
-    let job = s.download(owner, "https://yt/1", &[]).await;
+    let job = s
+        .download(owner, "https://www.youtube.com/watch?v=1", &[])
+        .await;
     assert_eq!(s.downloads(other).await, json!([]));
 
     // Neither someone else's playlist nor someone else's track can be used.
     let theirs = s.playlist(other, "Theirs", &[]).await;
-    let body = json!({"url": "https://yt/2", "playlist_ids": [theirs]});
+    let body = json!({"url": "https://www.youtube.com/watch?v=2", "playlist_ids": [theirs]});
     let (status, _) = s.call(owner, "POST", "/ingest/ytdlp", Some(body)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(s.downloads(owner).await.as_array().unwrap().len(), 1);
 
     let mine = s.playlist(owner, "Mine", &[]).await;
-    s.download(owner, "https://yt/1", &[&mine]).await;
+    s.download(owner, "https://www.youtube.com/watch?v=1", &[&mine])
+        .await;
     s.track(other, "ab01", "Not yours").await;
     s.report(owner, job, json!({"ok": true, "result": {"hash": "ab01"}}))
         .await;
@@ -622,7 +647,7 @@ async fn downloads_are_private_to_their_owner(pool: PgPool) {
 async fn the_cli_contract_still_holds(pool: PgPool) {
     let s = Server::new(pool);
     let user = s.user("dj").await;
-    let body = json!({"url": "https://yt/1"});
+    let body = json!({"url": "https://www.youtube.com/watch?v=1"});
     let (status, accepted) = s.call(user, "POST", "/ingest/ytdlp", Some(body)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(accepted["status"], "accepted");
@@ -641,7 +666,7 @@ async fn the_cli_contract_still_holds(pool: PgPool) {
     .await;
     assert_eq!(s.get(user, &path).await.1["status"], "succeeded");
     let (_, completed) = s.get(user, "/ingest/ytdlp/completed").await;
-    assert_eq!(completed, json!(["https://yt/1"]));
+    assert_eq!(completed, json!(["https://www.youtube.com/watch?v=1"]));
 }
 
 // ---- audio (M5) ------------------------------------------------------------------
@@ -969,13 +994,19 @@ async fn a_batch_downloads_only_what_is_missing(pool: PgPool) {
     let set = s.playlist(user, "Set", &[]).await;
 
     // One whose track is known, one from before that was recorded, one deleted since.
-    let known = s.download(user, "https://yt/known", &[]).await;
+    let known = s
+        .download(user, "https://www.youtube.com/watch?v=known", &[])
+        .await;
     s.track(user, "aa11", "Known").await;
     s.report(user, known, json!({"ok": true, "result": {"hash": "aa11"}}))
         .await;
-    let old = s.download(user, "https://yt/old", &[]).await;
+    let old = s
+        .download(user, "https://www.youtube.com/watch?v=old", &[])
+        .await;
     s.report(user, old, json!({"ok": true})).await;
-    let deleted = s.download(user, "https://yt/deleted", &[]).await;
+    let deleted = s
+        .download(user, "https://www.youtube.com/watch?v=deleted", &[])
+        .await;
     s.report(
         user,
         deleted,
@@ -985,7 +1016,7 @@ async fn a_batch_downloads_only_what_is_missing(pool: PgPool) {
 
     let videos: Vec<Value> = ["known", "old", "deleted", "new"]
         .iter()
-        .map(|v| json!({"url": format!("https://yt/{v}"), "title": v}))
+        .map(|v| json!({"url": format!("https://www.youtube.com/watch?v={v}"), "title": v}))
         .collect();
     let body = json!({"videos": videos, "playlist_ids": [set]});
     let path = "/ingest/ytdlp/batch";
@@ -1026,12 +1057,13 @@ async fn a_batch_respects_its_limits(pool: PgPool) {
     let (user, other) = (s.user("dj").await, s.user("other").await);
     let theirs = s.playlist(other, "Theirs", &[]).await;
     let path = "/ingest/ytdlp/batch";
-    let body = json!({"videos": [{"url": "https://yt/1"}], "playlist_ids": [theirs]});
+    let body =
+        json!({"videos": [{"url": "https://www.youtube.com/watch?v=1"}], "playlist_ids": [theirs]});
     assert_eq!(
         s.call(user, "POST", path, Some(body)).await.0,
         StatusCode::NOT_FOUND
     );
-    let body = json!({"videos": vec![json!({"url": "https://yt/1"}); 1001]});
+    let body = json!({"videos": vec![json!({"url": "https://www.youtube.com/watch?v=1"}); 1001]});
     assert_eq!(
         s.call(user, "POST", path, Some(body)).await.0,
         StatusCode::BAD_REQUEST
@@ -1146,11 +1178,15 @@ async fn cookies_go_in_but_never_out_to_a_client(pool: PgPool) {
 
     // A download YouTube blocks says they expired; one that fails for its own
     // reasons doesn't.
-    let job = s.download(user, "https://yt/1", &[]).await;
+    let job = s
+        .download(user, "https://www.youtube.com/watch?v=1", &[])
+        .await;
     s.report(user, job, json!({"ok": false, "error": "Private video"}))
         .await;
     assert_eq!(status().await, "ok");
-    let job = s.download(user, "https://yt/2", &[]).await;
+    let job = s
+        .download(user, "https://www.youtube.com/watch?v=2", &[])
+        .await;
     let blocked = "ERROR: [youtube] x: Sign in to confirm you\u{2019}re not a bot. Use --cookies";
     s.report(user, job, json!({"ok": false, "error": blocked}))
         .await;
@@ -1193,7 +1229,7 @@ async fn fake_youtube() -> String {
             "video" => StatusCode::BAD_REQUEST.into_response(),
             "broken" => StatusCode::BAD_GATEWAY.into_response(),
             url => Json(json!({"title": headers["x-user-id"].to_str().unwrap(), "url": url, "entries": [
-                {"title": "One", "url": "https://yt/1", "duration_secs": null, "uploader": "U", "thumbnail": null, "video_id": "1"}
+                {"title": "One", "url": "https://www.youtube.com/watch?v=1", "duration_secs": null, "uploader": "U", "thumbnail": null, "video_id": "1"}
             ]}))
             .into_response(),
         }
@@ -1204,7 +1240,7 @@ async fn fake_youtube() -> String {
         if ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             StatusCode::PRECONDITION_FAILED.into_response()
         } else {
-            Json(json!([{"title": "Techno", "url": "https://yt/list", "entry_count": null}]))
+            Json(json!([{"title": "Techno", "url": "https://www.youtube.com/watch?v=list", "entry_count": null}]))
                 .into_response()
         }
     }
@@ -1589,12 +1625,16 @@ async fn chosen_tracks_are_downloaded_into_the_playlist(pool: PgPool) {
     assert_eq!(answer["queued"], 1);
 
     // Next to what comes from YouTube, whose own list stays as it was.
-    s.download(user, "https://yt/1", &[]).await;
+    s.download(user, "https://www.youtube.com/watch?v=1", &[])
+        .await;
     let (_, all) = s.get(user, "/downloads").await;
     assert_eq!(column(&all, "source"), ["youtube", "soulseek"]);
     assert_eq!(all[1]["title"], "Ana - Solar Drift (Extended Mix)");
     assert_eq!(all[1]["playlists"][0]["name"], "Warm up");
-    assert_eq!(column(&s.downloads(user).await, "url"), ["https://yt/1"]);
+    assert_eq!(
+        column(&s.downloads(user).await, "url"),
+        ["https://www.youtube.com/watch?v=1"]
+    );
 
     let job = s.claim(JobKind::SoulseekDownload).await;
     assert_eq!(job.payload.0["track"]["files"][0]["username"], "alice");
@@ -1663,4 +1703,208 @@ async fn soulseek_searches_are_private_and_optional(pool: PgPool) {
         .call(owner, "POST", "/soulseek/searches", Some(body))
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+// ---- SoundCloud (M25) -----------------------------------------------------------
+
+/// What the app sends after the user signs in: the `oauth_token` and nothing else.
+fn soundcloud_session(name: &str) -> Value {
+    json!({"token": format!("2-{}-{name}", "x".repeat(40))})
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn a_soundcloud_session_goes_in_but_never_out_to_a_client(pool: PgPool) {
+    let s = Server::new(pool);
+    let (token, user) = s.login("/auth/register", "dj", Value::Null).await;
+    let status = || async {
+        let (_, answer) = s.send_json(&token, "GET", "/auth/soundcloud").await;
+        answer["status"].as_str().unwrap().to_string()
+    };
+    let sign_in = |session: Value| {
+        let request = Request::builder()
+            .method("PUT")
+            .uri("/auth/soundcloud")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(session.to_string()))
+            .unwrap();
+        s.app.clone().oneshot(request)
+    };
+    assert_eq!(status().await, "missing");
+    let bad = sign_in(json!({"token": "a=1\n.soundcloud.com"}))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let signed = sign_in(soundcloud_session("mine")).await.unwrap();
+    assert_eq!(signed.status(), StatusCode::NO_CONTENT);
+    assert_eq!(status().await, "ok");
+
+    // Only the download service, acting for the user, can read it, or set it.
+    let inside = "/internal/soundcloud/session";
+    let from_app = s.send_json(&token, "GET", inside).await.0;
+    assert_eq!(from_app, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.get(user, inside).await.1, soundcloud_session("mine"));
+    let service_signs_in = s
+        .call(
+            user,
+            "PUT",
+            "/auth/soundcloud",
+            Some(soundcloud_session("other")),
+        )
+        .await;
+    assert_eq!(service_signs_in.0, StatusCode::UNAUTHORIZED);
+
+    // SoundCloud refusing it makes the app ask the user to sign in again, and the
+    // lists are not even asked for.
+    let expired = s
+        .call(user, "POST", "/internal/soundcloud/expired", None)
+        .await;
+    assert_eq!(expired.0, StatusCode::NO_CONTENT);
+    assert_eq!(status().await, "expired");
+    let likes = s.send_json(&token, "GET", "/soundcloud/likes").await.0;
+    assert_eq!(likes, StatusCode::PRECONDITION_REQUIRED);
+    sign_in(soundcloud_session("new")).await.unwrap();
+    assert_eq!(status().await, "ok");
+
+    let signed_out = s.send_json(&token, "DELETE", "/auth/soundcloud").await.0;
+    assert_eq!(signed_out, StatusCode::NO_CONTENT);
+    assert_eq!(status().await, "missing");
+    assert_eq!(s.get(user, inside).await.0, StatusCode::NOT_FOUND);
+}
+
+/// Stands in for yt-dlp-ingest's SoundCloud side.
+async fn fake_soundcloud() -> String {
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use std::collections::HashMap;
+
+    fn track(n: &str) -> Value {
+        json!({"url": format!("https://soundcloud.com/a/{n}"), "title": n, "artist": "A",
+               "duration_seconds": 300.0, "artwork_url": null, "quality": "original",
+               "external_download": null})
+    }
+    async fn likes(
+        headers: HeaderMap,
+        Query(query): Query<HashMap<String, String>>,
+    ) -> Json<Value> {
+        let whose = headers["x-user-id"].to_str().unwrap().to_string();
+        match query.get("next") {
+            None => Json(json!({"tracks": [track(&whose)], "next": "page-2"})),
+            Some(next) => Json(json!({"tracks": [track(next)], "next": null})),
+        }
+    }
+    async fn search(Query(query): Query<HashMap<String, String>>) -> axum::response::Response {
+        match query["q"].as_str() {
+            "refused" => StatusCode::PRECONDITION_FAILED.into_response(),
+            q => Json(json!({"tracks": [track(q)], "next": null})).into_response(),
+        }
+    }
+    let app = Router::new()
+        .route("/soundcloud/likes", get(likes))
+        .route("/soundcloud/search", get(search));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn soundcloud_is_read_as_the_user_until_it_refuses_the_session(pool: PgPool) {
+    let s = Server::with_youtube(pool, &fake_soundcloud().await);
+    let user = s.user("dj").await;
+    let likes = "/soundcloud/likes";
+    assert_eq!(
+        s.get(user, likes).await.0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+
+    let sealed = bvault_auth::encrypt_cookie("2-token", &[0; 32]).unwrap();
+    s.state
+        .meta
+        .set_soundcloud_token(user, Some(&sealed))
+        .await
+        .unwrap();
+    let (status, first) = s.get(user, likes).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(column(&first["tracks"], "title"), [user.to_string()]); // whose session
+    assert_eq!(first["next"], "page-2");
+    let second = s.get(user, "/soundcloud/likes?next=page-2").await.1;
+    assert_eq!(column(&second["tracks"], "title"), ["page-2"]);
+    assert_eq!(second["next"], Value::Null);
+
+    let found = s.get(user, "/soundcloud/search?q=breaks").await.1;
+    assert_eq!(column(&found["tracks"], "title"), ["breaks"]);
+    assert_eq!(
+        s.get(user, "/soundcloud/search?q=").await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let refused = s.get(user, "/soundcloud/search?q=refused").await.0;
+    assert_eq!(refused, StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(s.get(user, "/auth/soundcloud").await.1["status"], "expired");
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn originals_are_asked_for_in_spaced_turns(pool: PgPool) {
+    let s = Server::new(pool);
+    let user = s.user("dj").await;
+    let other = s.user("other").await;
+    let turn = |who: Uuid| {
+        let s = &s;
+        async move {
+            let (status, turn) = s
+                .call(who, "POST", "/internal/soundcloud/original-turn", None)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            turn["at"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+        }
+    };
+    let now = s.db_now().await;
+    let first = turn(user).await;
+    let second = turn(user).await;
+    let third = turn(user).await;
+    assert!(first >= now && first - now < chrono::TimeDelta::seconds(2));
+    assert_eq!(second - first, chrono::TimeDelta::milliseconds(7500));
+    assert_eq!(third - second, chrono::TimeDelta::milliseconds(7500));
+    // Another account has its own turns.
+    assert!(turn(other).await - now < chrono::TimeDelta::seconds(2));
+}
+
+#[sqlx::test]
+#[ignore = "needs Postgres (DATABASE_URL)"]
+async fn only_youtube_and_soundcloud_tracks_can_be_downloaded(pool: PgPool) {
+    let s = Server::new(pool);
+    let user = s.user("dj").await;
+    for url in [
+        "http://169.254.169.254/latest/meta-data",
+        "https://soundcloud.com/artist/sets/a-set",
+        "https://example.com/song.mp3",
+    ] {
+        let body = json!({ "url": url });
+        let (status, _) = s
+            .call(user, "POST", "/ingest/ytdlp", Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{url}");
+        let batch = json!({ "videos": [body] });
+        let (status, _) = s
+            .call(user, "POST", "/ingest/ytdlp/batch", Some(batch))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{url}");
+    }
+    s.download(user, "https://soundcloud.com/artist/a-track", &[])
+        .await;
+    s.download(user, "https://youtu.be/abc", &[]).await;
+    let (_, listed) = s.get(user, "/downloads").await;
+    let mut sources = column(&listed, "source");
+    sources.sort();
+    assert_eq!(sources, ["soundcloud", "youtube"]);
 }

@@ -10,6 +10,7 @@ mod marks;
 mod routes;
 mod sessions;
 mod soulseek;
+mod soundcloud;
 mod state;
 #[cfg(test)]
 mod tests;

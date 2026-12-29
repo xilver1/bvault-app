@@ -255,6 +255,81 @@ impl Meta {
         .await?)
     }
 
+    // ---- auth: SoundCloud session (ciphertext; the gateway holds the key) ----
+
+    pub async fn soundcloud_token(&self, user_id: Uuid) -> Result<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>(
+            "select soundcloud_token from users where id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
+    /// A session the user just signed in with, or `None` to forget it.
+    pub async fn set_soundcloud_token(
+        &self,
+        user_id: Uuid,
+        ciphertext: Option<&[u8]>,
+    ) -> Result<()> {
+        sqlx::query(
+            "update users set soundcloud_token = $2, soundcloud_token_expired = false where id = $1",
+        )
+        .bind(user_id)
+        .bind(ciphertext)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// SoundCloud no longer accepts the stored session.
+    pub async fn expire_soundcloud_token(&self, user_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "update users set soundcloud_token_expired = true where id = $1 and soundcloud_token is not null",
+        )
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// (a session is stored, SoundCloud rejected it).
+    pub async fn soundcloud_state(&self, user_id: Uuid) -> Result<(bool, bool)> {
+        Ok(sqlx::query_as(
+            r#"
+            select soundcloud_token is not null, soundcloud_token_expired
+            from users where id = $1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Book the next turn to ask SoundCloud for an original file, `spacing` after
+    /// the last one booked, and say when it is. One statement, so pods racing for
+    /// turns each get their own.
+    pub async fn book_soundcloud_original(
+        &self,
+        user_id: Uuid,
+        spacing: Duration,
+    ) -> Result<DateTime<Utc>> {
+        // The update locks the row, so the turn returned is this request's alone.
+        Ok(sqlx::query_scalar(
+            r#"
+            update users
+            set soundcloud_next_original = greatest(now(), coalesce(soundcloud_next_original, now())) + $2
+            where id = $1
+            returning soundcloud_next_original - $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(spacing)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn delete_session(&self, token_hash: &str) -> Result<()> {
         sqlx::query("delete from sessions where token_hash = $1")
             .bind(token_hash)
